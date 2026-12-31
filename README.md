@@ -1,7 +1,7 @@
 # WiiU4Wii
 
-Runs Wii U software and games on an original Wii. The Wii U's main CPU is from the same PowerPC family as
-the Wii's, so game code runs natively instead of being interpreted; the operating system, the
+WiiU4Wii runs Wii U software and games natively on the original Nintendo Wii. The Wii U's main CPU is from the same PowerPC family as
+the Wii's, so game code is ran natively instead of being interpreted; the operating system, the
 other two CPU cores and the graphics chip are emulated.
 
 Current version: **alpha 0.002**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
@@ -23,12 +23,7 @@ Current version: **alpha 0.002**. Download: [Releases](https://github.com/geotic
 | Minecraft: Wii U Edition, menus | **19** | usable |
 | Minecraft: Wii U Edition, tutorial world | **2 to 3** | runs, too slow to play |
 
-Measured in a custom build of the Dolphin emulator (with ironic, a Starlet emulator). It has not been
-tested on a real Wii yet: that will probably be slower, and it may not start at all. The USB drive was
-simulated as an SSD of 35 MB/s; a slow USB stick means longer loading and more stutter.
-
-The FPS are pictures drawn per second. The game itself runs faster than that: 60 in the level and
-about 30 on the map. Both numbers are lower for the first 20 to 30 s after a level or the map has loaded.
+These statistics were measured in a custom build of the Dolphin emulator (**Ironic**, a Starlet emulator). WiiU4Wii currently does not work on a real Wii; this will be fixed in the next update.
 
 ## New in 0.002
 
@@ -43,12 +38,13 @@ about 30 on the map. Both numbers are lower for the first 20 to 30 s after a lev
 
 ## What you need
 
-- A Wii with [BootMii](https://bootmii.org/) and an SD card
+- A Wii with [BootMii](https://bootmii.org/) installed to an SD card
 - A GameCube controller (Wii Remotes do not work in this version)
+- The latest version of WiiU4Wii
 - For retail games: a USB 2.0 drive with more than 1 GB free, and a decrypted copy you made of a game
-  you own. No games, keys or Nintendo files are included.
-
-## Install
+  you own. Provide your own game files.
+  
+## Installation
 
 1. **Back up** `armboot.bin` and `ppcboot.elf` from `sd:/bootmii/`, if they are there.
 2. Copy the two files from the release to `sd:/bootmii/`. Always use both from the same version.
