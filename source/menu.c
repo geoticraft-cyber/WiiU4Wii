@@ -14,7 +14,7 @@
 #include "opt.h"
 
 #define NAME "WiiU4Wii"
-#define VERSION "0.003"
+#define VERSION "0.003.1"
 VmExtent g_ext[256] ATTRIBUTE_ALIGN(32); int g_next, g_swapdev; u32 g_ram;
 
 // ---- the text screen ------------------------------------------------------
@@ -303,9 +303,10 @@ static u32 usb_sum(u8 *a, u32 K, int N, u32 lba, u32 *sum, bool *ok, u32 *bad, b
     u64 t = 0; for (int i = 0; i < N; i++) { u64 t0 = gettime(); *ok &= g_disk_usb.readSectors(lba + i * (K / 512), K / 512, a); t += gettime() - t0; u32 h = 0; for (int k = 0; k < K / 4; k++) h = (h << 1 | h >> 31) ^ ((u32 *)a)[k]; if (cmp) *bad += sum[i] != h; else sum[i] = h; }
     return N * (K / 1024) * 1000ull / (ticks_to_millisecs(t) + 1);
 }
-static void usb_check(void) {                          // 2 MB read twice; 1 MB written to the swap file, whose content means nothing now, and read back
+static void usb_check(void) {                          // 2 MB read twice; 1 to 3 MB written to the swap file, whose content means nothing now, and read back
     enum { K = 128 * 1024, N = 16 }; s_check[0] = 0; if (!s_usb) return;
-    u8 *a = aligned_alloc(32, K); if (!a) return; u32 sum[N], bad = 0, w = 0, lba = 8192; bool ok = true;
+    // In MEM2, as most of what is swapped: the USB controller takes it from there as it is, in large pieces.
+    u8 *own = g_disc_size ? NULL : aligned_alloc(32, K), *a = own ? own : g_disc_mem + g_disc_size; if (!own && !g_disc_size) return; u32 sum[N], bad = 0, w = 0, low = 0, lba = 8192; bool ok = true;
     mail_call(NULL, MB_TURBO, 1, 0, 0, 0); u64 t; u32 rd = usb_sum(a, K, N, lba, sum, &ok, &bad, false), r2 = usb_sum(a, K, N, lba, sum, &ok, &bad, true); bool turbo = false; if (r2 > rd) rd = r2;
     if (ok && !bad && mail_call(NULL, MB_TURBO, 1, 0, 1, 0) == 1) {       // faster, if this controller and this drive get on with it: four times the same data, or not at all
         bool fine = true; u32 wrong = 0; r2 = 0; for (int i = 0; i < 4; i++) { u32 r = usb_sum(a, K, N, lba, sum, &fine, &wrong, true); if (r > r2) r2 = r; }
@@ -314,11 +315,15 @@ static void usb_check(void) {                          // 2 MB read twice; 1 MB 
     }
     if (g_next > 0 && g_swapdev && g_ext[0].count >= N * (K / 512)) {
         u32 at = g_ext[0].lba, seed = (u32)gettime() | 1; t = 0;
-        for (int i = 0; i < 8; i++) { u32 v = seed + i * 77777; for (int k = 0; k < K / 4; k++) ((u32 *)a)[k] = v = v * 1664525 + 1013904223; u64 t0 = gettime(); ok &= g_disk_usb.writeSectors(at + i * (K / 512), K / 512, a); t += gettime() - t0; }
-        w = 8 * (K / 1024) * 1000ull / (ticks_to_millisecs(t) + 1);
+        // Up to three times, 1 MB each: a stick that was idle or is tidying up can hold up the first one.
+        for (int r = 0; r < 3; r++) {
+            t = 0; for (int i = 0; i < 8; i++) { u32 v = seed + i * 77777; for (int k = 0; k < K / 4; k++) ((u32 *)a)[k] = v = v * 1664525 + 1013904223; u64 t0 = gettime(); for (int h = 0; h < 2; h++) ok &= g_disk_usb.writeSectors(at + (i * 2 + h) * (K / 1024), K / 1024, a + h * (K / 2)); t += gettime() - t0; }
+            u32 s = 8 * (K / 1024) * 1000ull / (ticks_to_millisecs(t) + 1); if (s > w) w = s; if (!low || s < low) low = s;
+            LOG("USB write test %d: %u KB/s, buffer at %08x", r + 1, (unsigned)s, (unsigned)MEM_VIRTUAL_TO_PHYSICAL(a)); if (s > 8192) break;
+        }
         for (int i = 0; i < 8; i++) { memset(a, 0, K); ok &= g_disk_usb.readSectors(at + i * (K / 512), K / 512, a); u32 v = seed + i * 77777, d = 0; for (int k = 0; k < K / 4; k++) { v = v * 1664525 + 1013904223; d |= ((u32 *)a)[k] ^ v; } bad += !!d; }
     }
-    free(a); char b[40] = ""; if (w) snprintf(b, sizeof b, ", writes %u.%u", (unsigned)w / 1024, (unsigned)(w % 1024) * 10 / 1024);
+    free(own); char b[40] = ""; if (w) snprintf(b, sizeof b, ", writes %u.%u", (unsigned)w / 1024, (unsigned)(w % 1024) * 10 / 1024); if (w > low * 3 / 2) snprintf(b + strlen(b), sizeof b - strlen(b), " (at worst %u.%u)", (unsigned)low / 1024, (unsigned)(low % 1024) * 10 / 1024);
     if (!ok || bad) snprintf(s_check, sizeof s_check, RED "USB check: %s, %u blocks wrong. Do not play, send a photo" WHITE, ok ? "BAD DATA" : "ERRORS", (unsigned)bad);
     else snprintf(s_check, sizeof s_check, "USB: reads %u.%u%s MB/s%s, data check OK", (unsigned)rd / 1024, (unsigned)(rd % 1024) * 10 / 1024, b, turbo ? " (fast mode)" : "");
     LOG("%s", s_check);
@@ -335,9 +340,12 @@ void menu_init(bool sd, bool usb) {
 }
 #ifdef ARMBOOT
 static char s_log[2048] ATTRIBUTE_ALIGN(32);
+// The firmware may hang on USB hardware that does not answer. Ask it nothing meanwhile: the answer would never come, and
+// the menu would stop with it, for the GameCube controller too.
+static bool fw_well(void) { return !((vu32 *)(PAD_AT | 0xC0000000))[FW_BUSY]; }
 static int fw_log(void) {                              // the firmware's messages; not for every picture
     static int n; static u32 t; static char keep[2048];
-    if (!t || gettick() - t > secs_to_ticks(1) / 2) { t = gettick() | 1; n = mail_call(NULL, MB_LOG, 0, 0, sizeof s_log, MEM_VIRTUAL_TO_PHYSICAL(s_log)); DCInvalidateRange(s_log, sizeof s_log); if (n < 0) n = 0; if (n > (int)sizeof s_log - 1) n = sizeof s_log - 1; memcpy(keep, s_log, n); }
+    if (!t || (gettick() - t > secs_to_ticks(1) / 2 && fw_well())) { t = gettick() | 1; n = mail_call(NULL, MB_LOG, 0, 0, sizeof s_log, MEM_VIRTUAL_TO_PHYSICAL(s_log)); DCInvalidateRange(s_log, sizeof s_log); if (n < 0) n = 0; if (n > (int)sizeof s_log - 1) n = sizeof s_log - 1; memcpy(keep, s_log, n); }
     memcpy(s_log, keep, n); s_log[n] = 0; return n;
 }
 static u32 drive_changes(void) { Mail m; return mail_call(&m, MB_INFO, 0, 0, 0, 0) > 0 ? m.pad[0] : 0; }
@@ -389,12 +397,13 @@ bool menu_run(char *path, u32 size) {
 #endif
 #ifdef ARMBOOT
         static const char *const ST[] = { "Bluetooth does not answer yet", "press a button on it (or 1 and 2)", OCHRE "connected, please plug in the Nunchuk" WHITE, "connected, with Nunchuk" };
-        static const char *const KIND[] = { "", "Classic Controller: connected", "Wii U Pro Controller: connected" };
-        int st = remote(NULL), kd = input_kind(); if (st < 0 || st > 3) st = 0; if (kd == 1 || kd == 2) say("%s", KIND[kd]); else say("Wii Remote: %s", ST[st]);
+        extern bool g_fw_other; static const char *const KIND[] = { "", "Classic Controller: connected", "Wii U Pro Controller: connected" };
+        int st = remote(NULL), kd = input_kind(); if (st < 0 || st > 3) st = 0; if (g_fw_other) say(RED "armboot.bin is from another version. Copy BOTH files from the same release." WHITE); else if (kd == 1 || kd == 2) say("%s", KIND[kd]); else say("Wii Remote: %s", ST[st]);
         // What the firmware last said about it, for when it does not work.
-        if (st < 2) { const char *w = st ? "remote: " : "bluetooth: "; int l = strlen(w), i = fw_log(); for (; i > 0; i--) if (!strncmp(s_log + i - 1, w, l) && (i == 1 || s_log[i - 2] == '\n')) { say("\n  last: %.*s", (int)strcspn(s_log + i - 1 + l, "\n"), s_log + i - 1 + l); break; } }
+        if (st < 2 && !g_fw_other) { const char *w = st ? "remote: " : "bluetooth: "; int l = strlen(w), i = fw_log(); for (; i > 0; i--) if (!strncmp(s_log + i - 1, w, l) && (i == 1 || s_log[i - 2] == '\n')) { say("\n  last: %.*s", (int)strcspn(s_log + i - 1 + l, "\n"), s_log + i - 1 + l); break; } }
 #endif
-        say("\nStorage: %s\n", !g_store_usb ? "[SD CARD]  (" N_2 ": Switch to USB)" : "[USB]      (" N_2 ": Switch to SD)");
+        extern vu8 g_pad; extern volatile bool g_pad_on; char gp[40]; snprintf(gp, sizeof gp, g_pad_on ? "   GameCube controller: port %d" : "   GameCube controller: none", g_pad + 1);
+        say("\nStorage: %s%s\n", !g_store_usb ? "[SD CARD]  (" N_2 ": Switch to USB)" : "[USB]      (" N_2 ": Switch to SD)", gp);
 #ifdef ARMBOOT
         say(B_A("A") ": Select | " B_(N_1) ": Swap file | " B_(N_M " + " N_P) ": Exit\n");
 #else
@@ -412,7 +421,7 @@ bool menu_run(char *path, u32 size) {
             released(); continue;
         }
 #ifdef ARMBOOT
-        if ((!s_n && k & K_A) || (++ticks % 30 == 0 && drive_changes() != changes)) { drives_again(k & K_A); changes = drive_changes(); sel = 0; continue; }
+        if ((!s_n && k & K_A) || (++ticks >= 30 && fw_well() && (ticks = 0, drive_changes() != changes))) { drives_again(k & K_A); changes = drive_changes(); sel = 0; continue; }
 #endif
         if (!s_n) continue;
         if ((k & K_UP) && sel) sel--;

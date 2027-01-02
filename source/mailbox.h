@@ -1,7 +1,7 @@
 // Requests from Broadway to the Starlet firmware (starlet/main.c).
 // One request at a time: post its physical address, wait for the reply.
 #pragma once
-#define MB_VERSION 3
+#define MB_VERSION 4
 enum { MB_INFO = 1, MB_READ, MB_WRITE, MB_RESCAN, MB_RELOAD, MB_RESET, MB_OFF, MB_MAP, MB_AES, MB_LOG, MB_TURBO };
 typedef struct {
     unsigned op, dev;            // dev: 0 SD, 1 USB
@@ -25,6 +25,7 @@ typedef struct { unsigned magic[3], from, to, keep, room; } Again;
 // The Wii Remote, at a fixed place at the end of MEM2. state: 0 no Bluetooth yet, 1 looking for a remote, 2 connected
 // without a Nunchuk, 3 all there. in: buttons << 16 (as the remote sends them, 0x2000 Z, 0x4000 C), stick x << 8, y (signed).
 #define PAD_AT 0x13ffff00
+#define FW_BUSY 12               // not 0 while the firmware is at the USB hardware for its own purposes
 // Other controllers (firmware built with PADS=1) count as all there. kind: 1 Classic Controller (Pro), 2 Wii U Pro
 // Controller. pad: buttons as both of them send them, 1 for down, the two sticks' own at 0x20000 and 0x10000. sticks: lx ly rx ry, signed bytes.
 typedef struct { unsigned state, in, battery, kind, pad, sticks; } PadShare;

@@ -44,6 +44,7 @@ typedef struct {                // block device
 extern Disk g_sd, g_usb;
 bool sd_init(void);
 bool usb_init(void);
+bool usb_power(bool again);       // what IOS would have done; false: it has
 bool usb_turbo(bool on);           // true: it is on now
 bool usb_swap(void);              // two disks: use the other one, false: there is none
 bool has_wiiu(Disk *d);
@@ -51,6 +52,7 @@ int boot_again(void);            // the program that ran last, if it is still wh
 int boot_ram(void);              // the ppcboot.elf that ArmbootNow left in memory, once
 void bt_init(void);
 void bt_poll(void);               // takes in what the remote sent; quick, also called while a disk is at work
+bool bt_there(u32 ms);            // is there anything on the inner ports
 void bt_plug(void);               // starts the Bluetooth adapter when it shows up
 void bt_off(void);                // turns the remote off
 void usb_inner(bool again);

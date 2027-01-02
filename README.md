@@ -3,7 +3,7 @@
 WiiU4Wii runs Wii U software and games on the original Nintendo Wii. Both consoles have CPUs of the same PowerPC family, so
 game code runs natively instead of being interpreted. The operating system, the other two CPU cores and the graphics chip are emulated.
 
-Current version: **alpha 0.003**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
+Current version: **alpha 0.003.1**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
 
 | | |
 |---|---|
@@ -26,6 +26,12 @@ Current version: **alpha 0.003**. Download: [Releases](https://github.com/geotic
 Measured in Dolphin combined with **Ironic**, a Starlet emulator, with a USB drive of 35 MB/s. WiiU4Wii starts on a real Wii and the
 Wii Remote works there, but FPS have not been measured on one and may be lower. They are lower for the first seconds after loading.
 
+## New in 0.003.1
+
+- **Fixed**: when started from BootMii, no Wii Remote could connect ("Bluetooth does not answer yet"). Not yet confirmed on a real Wii.
+- **Fixed**: the menu could freeze while Bluetooth did not answer, so that a GameCube controller did nothing. Not yet confirmed either.
+- GameCube controllers work in any port, and the menu shows whether it sees one.
+
 ## New in 0.003
 
 - **Games start from one file**: `.wux`, `.wud` or `.wua`, from FAT32 or exFAT drives.
@@ -39,14 +45,18 @@ Wii Remote works there, but FPS have not been measured on one and may be lower. 
 
 ## What you need
 
-- A Wii with [BootMii](https://bootmii.org/) installed to an SD card
+- A Wii with one of these:
+  - [BootMii](https://bootmii.org/) installed, and an SD card
+  - the Homebrew Channel and ArmbootNow (`boot.dol` and `meta.xml` from the release), with an SD card or a USB drive
 - One of the controllers below
 - For retail games: a USB drive with more than 1 GB free (MBR, FAT32 or exFAT) and your own game files
 
 ## Installation
 
-1. **Back up** `armboot.bin` and `ppcboot.elf` from `sd:/bootmii/`, if they are there.
-2. Copy both files from the release to `sd:/bootmii/`. Never mix versions.
+1. **Back up** `armboot.bin` and `ppcboot.elf` from the folder `bootmii` on your SD card, if they are there.
+2. Copy both files from the release to that folder (`sd:/bootmii/`, or `usb:/bootmii/` with ArmbootNow). Never mix versions. They must be
+   called exactly `armboot.bin` and `ppcboot.elf`: a name like `armboot.1.bin` is ignored.
+   With ArmbootNow, also copy `boot.dol` and `meta.xml` to `apps/ArmbootNow/`.
 3. Copy your games:
 
    | Type | Where | Also needed |
@@ -56,7 +66,7 @@ Wii Remote works there, but FPS have not been measured on one and may be lower. 
    | Folder with `code`, `content`, `meta` | `usb:/wiiu/apps/<name>/` | |
    | Homebrew (`.wuhb`, `.rpx`) | `sd:/wiiu/apps/<name>/` | |
 
-4. Start BootMii. For retail games, make the swap file once: **1** on the Wii Remote or **Y** on a GameCube controller.
+4. Start BootMii, or ArmbootNow from the Homebrew Channel. The first line of the menu shows the version. For retail games, make the swap file once: **1** on the Wii Remote or **Y** on a GameCube controller.
 
 To get BootMii's own menu back, restore your two files. Use this at your own risk. Swapping wears flash drives.
 
@@ -135,4 +145,5 @@ Needs devkitPPC, devkitARM, libogc 3, libfat, ppc-zlib, ppc-zstd and the wut hea
 - `source/fat/` is [FatFs](http://elm-chan.org/fsw/ff/) by ChaN and [libdvm](https://github.com/devkitPro/libdvm) by fincs, with exFAT switched on.
 - The menu follows [nullDC4Wii](https://github.com/BenoitAdam94/nullDC4Wii) (MIT, (c) BenoitAdam94).
 - `starlet/` contains code from [mini](https://github.com/fail0verflow/mini), GPL v2 (`starlet/COPYING`).
+- Switching on the USB hardware follows [starstruck](https://github.com/DacoTaco/starstruck) by DacoTaco, GPL v2.
 - The overclock in `starlet/oc/` is from [WiiOverclock](https://github.com/Wack0/WiiOverclock) by Wack0, GPL v2.

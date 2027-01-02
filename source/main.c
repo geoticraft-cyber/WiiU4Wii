@@ -60,6 +60,7 @@ int main(int argc, char **argv) {
 #ifdef ARMBOOT
     Mail info; int fw = mail_call(&info, MB_INFO, 0, 0, 0, 0);
     LOG("Starlet firmware %d, SD %u MB, USB %u MB, MEM2 free up to %08x", fw, info.arg[0] >> 11, info.arg[1] >> 11, info.arg[2]);
+    { extern bool g_fw_other; g_fw_other = fw != MB_VERSION; }
     fat_with_exfat();
     if (info.arg[0] && fatMount("sd", &g_disk_sd, 0, FAT_CACHE)) sd = true;
     if (info.arg[1] && fatMount("usb", &g_disk_usb, 0, FAT_CACHE)) usb = true;

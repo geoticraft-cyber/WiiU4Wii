@@ -75,7 +75,7 @@ static void give(int r, int i, u32 len) {                // hands descriptor i o
     M->rtd[r][i] = TD(0xf0000000 | 7 << 21 | 1 << 18, (u32)M->data[r][i], (u32)&M->rtd[r][n], (u32)M->data[r][i] + len - 1);
     sync_out(); M->ring[r].tail = le((u32)&M->rtd[r][n]); sync_out();
 }
-static int reached(int r) { sync_in(); u32 h = le(M->ring[r].head); return h & 1 ? -1 : ((h & ~15) - (u32)&M->rtd[r][0]) / sizeof(Td); }
+static int reached(int r) { sync_in(); u32 h = le(M->ring[r].head), i = ((h & ~15) - (u32)&M->rtd[r][0]) / sizeof(Td); return h & 1 || i >= NR ? -1 : (int)i; }      // never a place outside the ring
 static void gone(const char *why) {
     con_printf("bluetooth: %s\n", why); s_usb = false; s_link = NONE; for (int r = 0; r < 3; r++) M->ring[r].info |= le(1 << 14);
     state(0);
@@ -323,20 +323,21 @@ void bt_poll(void) {
     write32(INTSTAT, 0xffffffff);
 }
 void bt_plug(void) {                                      // may take a tenth of a second when there is something new
-    static u32 t0, every, tries, none; u32 t = ticks(); if (s_usb || t - t0 < (every ? every : 300 * MS)) return; t0 = t;
-    bool any = false;
+    static u32 t0, every, tries, none, took; u32 t = ticks();
+    if (s_usb || t - t0 < (every ? every : 300 * MS) + 4 * took) return;          // what Broadway asks for goes first: after a long try a longer break
+    bool any = false; took = 0;
     for (int p = 0; p < 2; p++) {
         u32 v = read32(PORTS + 4 * p); if (v & 0x1f0000) write32(PORTS + 4 * p, v & 0x1f0000);
         if (!(v & 1)) continue;
-        any = true; if (adapter(p)) { tries = none = every = 0; return; }
+        any = true; if (adapter(p)) { tries = none = every = 0; t0 = ticks(); return; }
         bt_init();                                                             // in case the controller got stuck
     }
-    if (!any && ++none % 4) return;
+    if (!any && ++none % 4) { t0 = ticks(); return; }
     if (!any) con_printf("bluetooth: nothing there (%08x %08x, %08x)\n", read32(PORTS), read32(PORTS + 4), read32(CONTROL));
     // Again from the start: the port goes back to the USB 2.0 controller and over once more, which the adapter sees as a new
     // connection. At first often, then every 3 s, as this holds up the disk for a moment.
-    if (any && ++tries % 2) return;
-    usb_inner(any || none % 8 == 0); bt_init(); if (++tries > 12 || none > 24) every = 3000 * MS;
+    if (!any || ++tries % 2 == 0) { usb_inner(any || none % 8 == 0); bt_init(); if (++tries > 12 || none > 24) every = 3000 * MS; }
+    t0 = ticks(); took = t0 - t;
 }
 void bt_init(void) {
     zero32(OHCI_MEM, 0xf00); s_usb = false; state(0);
@@ -351,6 +352,7 @@ void bt_init(void) {
     write32(CONTROL, RUN | PLE);                                                          // within 2 ms of the reset
     write32(RHA, (read32(RHA) | 0x200) & ~0x100); write32(RHSTAT, 0x10000); udelay(20000);
 }
+bool bt_there(u32 ms) { for (u32 t = ticks();; udelay(5000)) { if ((read32(PORTS) | read32(PORTS + 4)) & 1) return true; if (ticks() - t > ms * MS) return false; } }
 void bt_off(void) {                                       // so that the remote does not stay on after the Wii has gone
     if (!s_usb || s_link != LINKED) return;
     s_cin = s_cout; hang_up(); s_wait = false; hci_push(); for (u32 t = ticks(); ticks() - t < 300 * MS && s_usb && s_link == LINKED;) bt_poll();

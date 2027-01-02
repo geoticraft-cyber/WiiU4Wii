@@ -20,3 +20,5 @@ reads and writes the disk images itself, which saves the time ironic's interpret
 `WII_PAD=file` plugs a PS3 controller into ironic's USB 1.1 controller (OHCI) while that file exists: 16 bytes of
 its report in hex, 128 = centre of a stick. The model stops the way Hollywood's does when work is added to a
 finished control list, and drops 8 and 16-bit writes to uncached MEM2.
+
+`WII_COLD=1` starts as from BootMii: the Bluetooth adapter stays away until the USB hardware has been switched on the way IOS does it.

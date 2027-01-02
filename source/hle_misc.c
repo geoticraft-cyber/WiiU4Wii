@@ -92,8 +92,10 @@ static OSDynLoad_Error OSDynLoad_Acquire_(const char *n, OSDynLoad_Module *m) {
     for (u32 i = 0; i < sizeof s_libs / sizeof *s_libs; i++) { u32 l = strlen(s_libs[i]); if (!strncmp(n, s_libs[i], l) && (!n[l] || n[l] == '.')) { *m = (OSDynLoad_Module)(i + 1); return 0; } }
     LOG("OSDynLoad_Acquire(%s): not available", n); *m = NULL; return (OSDynLoad_Error)0xfffffffa;
 }
+static bool s_kb; static bool kb_open(void) { return s_kb = true; } static bool kb_cancel(u8 *o) { bool r = s_kb; s_kb = false; if (o) *o = r; return r; }       // the keyboard: cancelled at once, the text stays as it was
 static OSDynLoad_Error OSDynLoad_FindExport_(OSDynLoad_Module m, OSDynLoad_ExportType t, const char *n, void **o) {
     *o = hle_find(n); if (*o) return 0;
+    if (strstr(n, "SwkbdAppearInputForm")) { *o = (void *)kb_open; return 0; } if (strstr(n, "SwkbdIsDecideCancelButton")) { *o = (void *)kb_cancel; return 0; }
     if ((u32)m > sizeof s_libs / sizeof *s_libs - 2) { *o = strstr(n, "GetWorkMemorySize") ? (void *)worksize : strstr(n, "Create") ? (void *)yes : (void *)zero; return 0; }     // system dialogs: they exist, and never show
     LOG("OSDynLoad_FindExport(%s): missing", n); return (OSDynLoad_Error)0xbad10001;
 }
