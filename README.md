@@ -1,16 +1,15 @@
 # WiiU4Wii
 
-WiiU4Wii runs Wii U software and games natively on the original Nintendo Wii. The Wii U's main CPU is from the same PowerPC family as
-the Wii's, so game code is ran natively instead of being interpreted; the operating system, the
-other two CPU cores and the graphics chip are emulated.
+WiiU4Wii runs Wii U software and games on the original Nintendo Wii. Both consoles have CPUs of the same PowerPC family, so
+game code runs natively instead of being interpreted. The operating system, the other two CPU cores and the graphics chip are emulated.
 
-Current version: **alpha 0.002**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
+Current version: **alpha 0.003**. Download: [Releases](https://github.com/geoticraft-cyber/WiiU4Wii/releases)
 
 | | |
 |---|---|
 | ![World map](screenshots/nsmbu-map.png) | ![Acorn Plains-1](screenshots/nsmbu-level-1.png) |
-| ![Minecraft](screenshots/minecraft-1.png) | ![Minecraft](screenshots/minecraft-2.png) |
-| ![Dynamismal](screenshots/dynamismal-2-level1.png) | ![Space Game](screenshots/spacegame-2-play.png) |
+| ![Minecraft](screenshots/minecraft-1.png) | ![Terraria](screenshots/terraria-world.png) |
+| ![Pilotwings](screenshots/pilotwings.png) | ![Dynamismal](screenshots/dynamismal-2-level1.png) |
 
 ## FPS
 
@@ -18,109 +17,122 @@ Current version: **alpha 0.002**. Download: [Releases](https://github.com/geotic
 |---|---|---|
 | Dynamismal (homebrew) | **60** | playable |
 | Space Game (homebrew) | **30** | playable |
-| New Super Mario Bros. U, first level | **12** | runs, slow |
-| New Super Mario Bros. U, world map | **1.5** | runs, too slow to play |
-| Minecraft: Wii U Edition, menus | **19** | usable |
-| Minecraft: Wii U Edition, tutorial world | **2 to 3** | runs, too slow to play |
+| Pilotwings (Virtual Console) | **60** | playable |
+| New Super Mario Bros. U, first level | **24 to 30** | playable |
+| New Super Mario Bros. U, world map | **3 to 4** | slow |
+| Terraria | **14 to 24** | playable |
+| Minecraft: Wii U Edition | **7** | slow |
 
-These statistics were measured in a custom build of the Dolphin emulator that combined **Ironic**, a Starlet emulator. WiiU4Wii currently does not work on a real Wii; this will be fixed in the next update.
+Measured in Dolphin combined with **Ironic**, a Starlet emulator, with a USB drive of 35 MB/s. WiiU4Wii starts on a real Wii and the
+Wii Remote works there, but FPS have not been measured on one and may be lower. They are lower for the first seconds after loading.
 
-## New in 0.002
+## New in 0.003
 
-- Minecraft: Wii U Edition starts: menus, inventory and the tutorial world work.
-- New Super Mario Bros. U: the first level is drawn at 12 FPS instead of 1.8, the world map at 1.5 instead of 0.5.
-- Scenery is kept on the Wii's GPU and only moved, instead of being worked out again for every picture.
-- Minecraft's terrain goes to the Wii's GPU straight from the game's memory, up to 950,000 corners a picture.
-- 12 MB more RAM for games: game code can be swapped too, and unused memory of the emulator goes to the game.
-- Swapping reads less than half as much from USB and reads ahead, so loading waits about a quarter less.
-- Fixed: a loading thread could be locked out for good, games could run 10% too fast, and the swap could damage
-  its own list of free memory when RAM was full.
+- **Games start from one file**: `.wux`, `.wud` or `.wua`, from FAT32 or exFAT drives.
+- **Controllers**: Wii Remote with Nunchuk, Classic Controller (Pro) and Wii U Pro Controller.
+- **Faster**: New Super Mario Bros. U runs its first level at 24 to 30 FPS instead of 12, its map at 3 to 4 instead of 1.5, and Minecraft at 7 instead of 3.
+- **New games**: Terraria and Pilotwings (Virtual Console).
+- **Real 16:9**, pixel for pixel, in 480p and 480i.
+- **Faster loading** and fewer writes to the USB drive.
+- **Fixed**: crashes in games that swap, missing corners in Minecraft, slow motion on the New Super Mario Bros. U map, and the missing
+  fonts that stopped Health & Safety Information.
 
 ## What you need
 
 - A Wii with [BootMii](https://bootmii.org/) installed to an SD card
-- A GameCube controller (Wii Remotes do not work in this version)
-- The latest version of WiiU4Wii
-- For retail games: a USB 2.0 drive with more than 1 GB free, and a decrypted copy you made of a game
-  you own. Provide your own game files.
-  
+- One of the controllers below
+- For retail games: a USB drive with more than 1 GB free (MBR, FAT32 or exFAT) and your own game files
+
 ## Installation
 
 1. **Back up** `armboot.bin` and `ppcboot.elf` from `sd:/bootmii/`, if they are there.
-2. Copy the two files from the release to `sd:/bootmii/`. Always use both from the same version.
-3. Put titles in `sd:/wiiu/apps/<name>/`: a `.wuhb` or `.rpx`, or for retail games the folders `code`,
-   `content` and `meta`. `tools/wua.py game.wua -x out` unpacks a `.wua`.
-4. Create `sd:/wiiu/save/` for saves.
-5. Start BootMii. For retail games press **Y** in the menu to make the swap file (1024 MB, on USB).
+2. Copy both files from the release to `sd:/bootmii/`. Never mix versions.
+3. Copy your games:
 
-To get BootMii's own menu back, restore your two files. Use this at your own risk: if BootMii is only
-installed as an IOS, keep the Homebrew Channel as your way back. Swapping wears flash drives.
+   | Type | Where | Also needed |
+   |---|---|---|
+   | `.wua` | `usb:/wiiu/` | |
+   | `.wux`, `.wud` | `usb:/wiiu/` | `usb:/wiiu/keys.txt` with your disc key and common key, one a line |
+   | Folder with `code`, `content`, `meta` | `usb:/wiiu/apps/<name>/` | |
+   | Homebrew (`.wuhb`, `.rpx`) | `sd:/wiiu/apps/<name>/` | |
+
+4. Start BootMii. For retail games, make the swap file once: **1** on the Wii Remote or **Y** on a GameCube controller.
+
+To get BootMii's own menu back, restore your two files. Use this at your own risk. Swapping wears flash drives.
 
 ## Controls
 
-| | GameCube pad |
-|---|---|
-| A, B, X, Y, D-pad, stick | the same |
-| + | Start |
-| ZL, ZR | L, R |
-| L, R | Z + L, Z + R |
-| Right stick | C stick |
-| Switch TV / GamePad picture | Z |
-| Quit | Start + Z |
+A paired Wii Remote connects when you press a button. To pair a new one, press 1 + 2 on it, or SYNC on it and on the Wii, while the menu is open.
 
-In the menu: D-pad and A to choose, B to go back, X for SD / USB, Y for the swap file, L + R to exit.
+| | Most games | Minecraft (camera) |
+|---|---|---|
+| Nunchuk stick | walk (left stick) | look around (right stick) |
+| D-pad | D-pad | walk (left stick) |
+| A | A | A |
+| B | B | ZR |
+| Z | Y | ZL |
+| C | R | X |
+| 1 | X | B |
+| 2 | ZR | R |
+| - | - | Y |
+| + | + | + |
+| - and + together | TV / GamePad picture | the same |
+| HOME | quit | quit |
+
+- **Classic Controller (Pro)**: plug it into the Wii Remote. Buttons and sticks as on the GamePad.
+- **Wii U Pro Controller**: press SYNC on it and on the Wii while the menu is open. Buttons and sticks as on the GamePad.
+- **GameCube controller**: Start is +, L / R are ZL / ZR, Z + L / Z + R are L / R, Z switches the picture, Start + Z quits.
+
+In Minecraft, choose "Continue playing offline" after Play Game.
+
+The Classic and Pro Controllers have not been tested with real hardware yet.
 
 ## Options
 
-Kept for each title. The defaults are fine for most.
+Saved for each title.
 
 | Option | |
 |---|---|
-| DRAW | how often a picture is drawn; the game goes on in between |
+| VIDEO | 480p or 480i (component cable; AV is always 480i) |
+| TV SHAPE | 16:9 sharp, 16:9 full screen, 4:3 or full height |
+| NUNCHUK STICK | walk, camera or by title |
+| DRAW | how often a picture is drawn |
 | RESOLUTION | of shadows and reflections |
 | SWAP | off, auto or force |
-| CATCH UP | a title that is late does not also wait for the TV |
-| SHOW FPS | game frames per second, including those that are not drawn |
-
-## How it works
-
-| Wii U part | Here |
-|---|---|
-| Main CPU core | Runs natively on the Wii's CPU |
-| Other two cores | Take turns on the same CPU (`sched.c`) |
-| Operating system | About 300 calls rewritten (`hle_*.c`) |
-| Graphics, homebrew | Mapped straight to the Wii's GPU (`hle_gx2.c`) |
-| Graphics, retail games | Vertices and lighting on the CPU, with shaders compiled to PowerPC code (`latte.c`, `latte_jit.inc`); triangles and textures on the Wii's GPU (`latte_gx.inc`) |
-| Memory | `armboot.bin` replaces Nintendo's IOS, which leaves 87 of the Wii's 88 MB free. The rest is compressed in RAM and swapped to USB (`vm.c`, `cpage.c`) |
+| CATCH UP | do not wait for the TV when a title is late |
+| SHOW FPS | speed of the game and data written to the drive |
 
 ## Limits
 
-- Lighting in retail games is worked out at the corners of triangles, so fine light effects are missing.
-- Only two retail games are tested: New Super Mario Bros. U (EU), whose first level has not been finished, and
-  Minecraft: Wii U Edition without updates, in the tutorial world only.
-- Entering a level takes about 15 s, and the screen can be grey for a moment.
-- No networking, no GamePad picture in retail games, hardly any audio there.
+- Hardly any sound in retail games, no networking and no GamePad picture.
+- Lighting is simpler than on a Wii U.
+- Minecraft can crash with a red screen on a real Wii, most likely while it makes a new world.
+- Games not listed above are untested.
+
+## How it works
+
+| Wii U | On the Wii |
+|---|---|
+| Main CPU core | runs natively |
+| Other two cores | take turns on the same CPU |
+| Operating system | rewritten system calls |
+| Graphics | shaders compiled to PowerPC code; triangles and textures on the Wii's GPU |
+| Memory | `armboot.bin` replaces IOS, which leaves 87 of 88 MB free; the rest is compressed and swapped to USB |
 
 ## Build
 
-Needs devkitPPC, devkitARM, libogc 3, libfat, ppc-zlib and the wut headers.
+Needs devkitPPC, devkitARM, libogc 3, libfat, ppc-zlib, ppc-zstd and the wut headers.
 
-    make bootmii    # ppcboot.elf + starlet/armboot.bin
-    make            # boot.dol: for the Homebrew Channel, with Wii Remotes, homebrew only
-    make bootmii SOFTDRAW=1    # development: adds software drawing, a slow reference picture (make clean first)
+    make bootmii               # ppcboot.elf + starlet/armboot.bin
+    make                       # boot.dol for the Homebrew Channel, homebrew only
+    make -C starlet OC=1       # starlet/armboot-945.bin: overclocks to 945 MHz
 
-### Overclock to 945 MHz (optional, at your own risk)
-
-    make -C starlet OC=1    # starlet/armboot-945.bin: use it as armboot.bin, with a ppcboot.elf built from the same source
-
-Raises the Wii's system clock from 243 to 315 MHz, so the CPU runs at 945 MHz instead of 729. **It can damage
-your Wii, and it has never been run on a real one from this project**, only imitated in the emulator. It is for
-newer Wiis (RVL-CPU-40 and later); on others the clock is left alone. To undo it, put the normal `armboot.bin` back.
-
-Tests are in `tests/`, the emulator setup in `tools/pair`.
+**The overclock can damage your Wii** and has never been run on a real one. Tests are in `tests/`, the emulator setup in `tools/pair`.
 
 ## Credits
 
+- The built-in font is a renamed subset of Liberation Sans, SIL Open Font License 1.1 (`LICENSE-font.txt`).
+- `source/fat/` is [FatFs](http://elm-chan.org/fsw/ff/) by ChaN and [libdvm](https://github.com/devkitPro/libdvm) by fincs, with exFAT switched on.
 - The menu follows [nullDC4Wii](https://github.com/BenoitAdam94/nullDC4Wii) (MIT, (c) BenoitAdam94).
 - `starlet/` contains code from [mini](https://github.com/fail0verflow/mini), GPL v2 (`starlet/COPYING`).
 - The overclock in `starlet/oc/` is from [WiiOverclock](https://github.com/Wack0/WiiOverclock) by Wack0, GPL v2.

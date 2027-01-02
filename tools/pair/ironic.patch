@@ -298,10 +298,10 @@ index 0000000..ad94b72
 +    pub fn wr(&self, i: usize, v: u32) { self.reg(i).store(v, SeqCst) }
 +}
 diff --git a/core/src/bus.rs b/core/src/bus.rs
-index f465522..78e1f08 100644
+index f465522..d5735cd 100644
 --- a/core/src/bus.rs
 +++ b/core/src/bus.rs
-@@ -52,8 +52,8 @@ impl Bus {
+@@ -52,17 +52,17 @@ impl Bus {
              mrom: BigEndianMemory::new(0x0000_2000, Some("./boot0.bin")),
              sram0: BigEndianMemory::new(0x0001_0000, None),
              sram1: BigEndianMemory::new(0x0001_0000, None),
@@ -312,11 +312,14 @@ index f465522..78e1f08 100644
  
              hlwd: Hollywood::new(),
              nand: NandInterface::new("./nand.bin"),
-@@ -62,7 +62,7 @@ impl Bus {
+             aes: AesInterface::new(),
+             sha: ShaInterface::new(),
              ehci: EhcInterface::new(),
-             ohci0: OhcInterface { idx: 0, ..Default::default() },
-             ohci1: OhcInterface { idx: 1, ..Default::default() },
+-            ohci0: OhcInterface { idx: 0, ..Default::default() },
+-            ohci1: OhcInterface { idx: 1, ..Default::default() },
 -            sd0: SDInterface::default(),
++            ohci0: OhcInterface::new(0),
++            ohci1: OhcInterface::new(1),
 +            sd0: SDInterface::new(),
              sd1: WLANInterface::default(),
  
@@ -334,8 +337,25 @@ index 0782f0d..5a45227 100644
  decl_mem_handle!(MEM2_HANDLE, Mem2, 0x03ff_ffff);
  
  decl_io_handle!(NAND_HANDLE, Nand,  0x0000_001f);
+diff --git a/core/src/bus/dispatch.rs b/core/src/bus/dispatch.rs
+index 98d07d3..74cf20c 100644
+--- a/core/src/bus/dispatch.rs
++++ b/core/src/bus/dispatch.rs
+@@ -31,10 +31,12 @@ impl Bus {
+     }
+     /// Perform a 16-bit physical memory write.
+     pub fn write16(&mut self, addr: u32, val: u16) {
++        if addr >= 0x13f0_0000 && addr < 0x1400_0000 { println!("PAD lost a 16-bit write to uncached MEM2 {:08x}", addr); return; }
+         self.do_write(addr, BusPacket::Half(val));
+     }
+     /// Perform an 8-bit physical memory write.
+     pub fn write8(&mut self, addr: u32, val: u8) {
++        if addr >= 0x13f0_0000 && addr < 0x1400_0000 { println!("PAD lost an 8-bit write to uncached MEM2 {:08x}", addr); return; }
+         self.do_write(addr, BusPacket::Byte(val));
+     }
+ 
 diff --git a/core/src/bus/mmio.rs b/core/src/bus/mmio.rs
-index 1d845bd..64d68e3 100644
+index 1d845bd..c272d5f 100644
 --- a/core/src/bus/mmio.rs
 +++ b/core/src/bus/mmio.rs
 @@ -66,10 +66,11 @@ impl Bus {
@@ -355,7 +375,7 @@ index 1d845bd..64d68e3 100644
      /// Emulate a slice of work on the system bus.
      pub fn step(&mut self, cpu_cycle: usize) {
          self.handle_step_hlwd(cpu_cycle);
-+        self.step_ehci();
++        self.step_ehci(); self.step_ohci();
          if !self.tasks.is_empty() {
              self.drain_tasks();
          }
@@ -494,10 +514,10 @@ index 08c5b17..539a7ff 100644
          }
  
 diff --git a/core/src/dev/ehci.rs b/core/src/dev/ehci.rs
-index 05b4565..04de1f3 100644
+index 05b4565..b4033f4 100644
 --- a/core/src/dev/ehci.rs
 +++ b/core/src/dev/ehci.rs
-@@ -1,55 +1,210 @@
+@@ -1,55 +1,242 @@
 -
 +//! EHCI host controller (big-endian registers and descriptors, as Hollywood
 +//! wires it) with one high-speed mass-storage stick backed by USB_IMAGE.
@@ -524,7 +544,7 @@ index 05b4565..04de1f3 100644
 +    img: Option<File>, blocks: u32, addr: u8, new_addr: Option<u8>, configured: bool,
 +    ctl: Vec<u8>, tog: [bool; 2], halt: [bool; 2], // [out, in]
 +    reply: Vec<u8>, at: usize, csw: Option<[u8; 13]>, wr: Option<(u64, u32)>, tag: u32, sense: u8, attention: bool, bad: bool,
-+    fault_every: u32, n: u32,
++    corrupt: u32, short: u32, nc: u32, ns: u32, written: std::collections::HashSet<u32>, fault_every: u32, n: u32,
 +}
 +impl Stick {
 +    fn setup(&mut self, s: &[u8]) -> bool {
@@ -572,8 +592,11 @@ index 05b4565..04de1f3 100644
 +            0x12 => { let mut r = vec![0u8, 0x80, 4, 2, 31, 0, 0, 0]; r.extend(b"ironic  USB stick       1.0 "); r.truncate(want as usize); let l = r.len() as u32; self.reply = r; self.done(0, want - l); }
 +            0x25 => { let mut r = (self.blocks - 1).to_be_bytes().to_vec(); r.extend(512u32.to_be_bytes()); self.reply = r; self.done(0, 0); }
 +            0x28 | 0x2a if fault || lba as u64 + cnt as u64 > self.blocks as u64 || want != cnt * 512 => { self.halt[(c[0] == 0x28) as usize] = true; self.done(1, want); }
-+            0x28 => { let mut b = vec![0u8; want as usize]; self.img.as_ref().unwrap().read_exact_at(&mut b, lba as u64 * 512).unwrap(); self.reply = b; self.done(0, 0); }
-+            0x2a => self.wr = Some((lba as u64 * 512, want)),
++            0x28 => { let mut b = vec![0u8; want as usize]; self.img.as_ref().unwrap().read_exact_at(&mut b, lba as u64 * 512).unwrap(); let mut res = 0;
++                if self.corrupt != 0 && self.written.contains(&(lba / 128)) { self.nc += 1; if self.nc % self.corrupt == 0 { let k = (self.nc as usize * 7919) % b.len(); b[k] ^= 4; println!("USB flipped a bit of {}", lba); } }
++                if self.short != 0 { self.ns += 1; if self.ns % self.short == 0 { b.truncate(b.len() - 100); res = 100; println!("USB short read at {}", lba); } }
++                self.reply = b; self.done(0, res); }
++            0x2a => { if self.corrupt != 0 { for l in lba / 128..=(lba + cnt as u32 - 1) / 128 { self.written.insert(l); } } self.wr = Some((lba as u64 * 512, want)) }
 +            _ => { println!("USB unknown SCSI op {:02x}", c[0]); self.sense = 5; if want != 0 { self.halt[1] = true; } self.done(1, want); }
 +        }
 +        Rx::Data(vec![])
@@ -589,7 +612,7 @@ index 05b4565..04de1f3 100644
  }
 +
 +#[derive(Default)]
-+pub struct EhcInterface { cmd: u32, sts: u32, intr: u32, frame: u32, periodic: u32, async_: u32, cf: u32, port: [u32; PORTS], vend: [u32; 32], stick: Stick, pub xfers: u64, tick: u32 }
++pub struct EhcInterface { cmd: u32, sts: u32, intr: u32, frame: u32, periodic: u32, async_: u32, cf: u32, port: [u32; PORTS], vend: [u32; 32], stick: Stick, two: Stick, path2: Option<String>, pub xfers: u64, tick: u32, fs: bool }
  impl EhcInterface {
      pub fn new() -> Self {
 -        EhcInterface {
@@ -603,8 +626,30 @@ index 05b4565..04de1f3 100644
 +            e.stick.blocks = (f.metadata().unwrap().len() / 512) as u32; e.stick.img = Some(f); e.stick.attention = true;
 +            e.port[1] = 0x1003; // connected, connect change
          }
++        e.path2 = std::env::var("USB_IMAGE2").ok();       // a second stick, on port 0 while the file is there
++        let num = |v: &str| std::env::var(v).ok().and_then(|x| x.parse().ok()).unwrap_or(0); e.stick.corrupt = num("USB_CORRUPT"); e.stick.short = num("USB_SHORT");
 +        e.stick.fault_every = std::env::var("USB_FAULT").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
 +        e
++    }
++}
++impl EhcInterface {
++    fn plug2(&mut self) {
++        let Some(p) = self.path2.clone() else { return };
++        let there = std::path::Path::new(&p).exists();
++        if there && self.two.img.is_none() {
++            let f = OpenOptions::new().read(true).write(true).open(p).expect("USB_IMAGE2");
++            self.two = Stick::default(); self.two.blocks = (f.metadata().unwrap().len() / 512) as u32; self.two.img = Some(f); self.two.attention = true;
++            self.port[0] |= 3; println!("USB second stick in");
++        }
++        if !there && self.two.img.is_some() { self.two = Stick::default(); self.port[0] = self.port[0] & !5 | 2; println!("USB second stick out"); }
++    }
++    /// Port 0 belongs to the companion controller once software has handed it over.
++    pub fn owner(&self, p: usize) -> bool { self.port[p] & 0x2000 != 0 }
++    pub fn companion(&mut self, there: bool) {
++        let p = self.port[0];
++        if there && !self.fs { self.fs = true; self.port[0] = p & !0x2000 | 3; }
++        if !there && self.fs { self.fs = false; self.port[0] = p & !0x2005 | 2; }
++        if self.fs && self.port[0] & 0x2001 == 0 { self.port[0] |= 3; }
      }
  }
 -
@@ -635,7 +680,7 @@ index 05b4565..04de1f3 100644
 -            0xcc => self.unk_cc = val,
 -            _ => panic!("Unimplemented EHCI write to {:04x}", off),
 +            0x10 => {
-+                if val & 2 != 0 { let (s, v) = (std::mem::take(&mut self.stick), self.vend); let there = s.img.is_some(); *self = EhcInterface::default(); self.stick = s; self.vend = v; self.stick.addr = 0; self.sts = 0x1000; self.port = [0x1000; PORTS]; if there { self.port[1] = 0x1003; } return None; }
++                if val & 2 != 0 { let (s, v, w, q) = (std::mem::take(&mut self.stick), self.vend, std::mem::take(&mut self.two), self.path2.take()); let there = s.img.is_some(); *self = EhcInterface::default(); self.stick = s; self.vend = v; self.stick.addr = 0; self.two = w; self.two.addr = 0; self.path2 = q; self.sts = 0x1000; self.port = [0x1000; PORTS]; if self.two.img.is_some() { self.port[0] = 0x1003; } if there { self.port[1] = 0x1003; } return None; }
 +                if val & 0x40 != 0 { self.sts |= 0x20; }
 +                self.cmd = val & !0x42;
 +                self.sts = (self.sts & !0x9000) | if val & 1 == 0 { 0x1000 } else { 0 } | if val & 0x21 == 0x21 { 0x8000 } else { 0 };
@@ -645,8 +690,9 @@ index 05b4565..04de1f3 100644
 +            0x54..=0x60 => {
 +                let i = (off - 0x54) / 4; let p = self.port[i];
 +                let mut n = (p & !(p & val & 0x2a)) & !0x1100 | val & 0x1100;           // write-1-to-clear changes; reset and power bits
++                n = n & !0x2000 | val & 0x2000;
 +                if val & 4 == 0 { n &= !4; }                                              // software can only disable
-+                if p & 0x100 != 0 && val & 0x100 == 0 && n & 1 != 0 && self.cf & 1 != 0 { n |= 4; self.stick.addr = 0; self.stick.configured = false; } // end of reset: high speed
++                if (i != 0 || self.two.img.is_some()) && p & 0x100 != 0 && val & 0x100 == 0 && n & 1 != 0 && self.cf & 1 != 0 { n |= 4; let s = if i == 0 { &mut self.two } else { &mut self.stick }; s.addr = 0; s.configured = false; } // end of reset: high speed
 +                if val & 0x100 != 0 { n &= !4; }
 +                self.port[i] = n;
 +            }
@@ -667,43 +713,49 @@ index 05b4565..04de1f3 100644
 -
 -
 +impl Bus {
++    /// What the USB controllers read and write in memory is little-endian (NetBSD ehci(4)/ohci(4) on the Wii, d2x cIOS).
++    pub fn le32(&mut self, a: u32) -> u32 { self.read32(a).swap_bytes() }
++    pub fn set_le32(&mut self, a: u32, v: u32) { self.write32(a, v.swap_bytes()); }
 +    /// One pass over the asynchronous list; called at a low rate.
 +    pub fn step_ehci(&mut self) {
 +        self.ehci.tick += 1;
++        if self.ehci.tick % 65536 == 0 { self.ehci.plug2(); }
 +        if self.ehci.tick % 64 != 0 || self.ehci.sts & 0x8000 == 0 { return; }
 +        let first = self.ehci.async_ & !31; let mut q = first;
 +        for _ in 0..16 {
 +            self.ehci_qh(q);
-+            q = self.read32(q) & !31;
++            q = self.le32(q) & !31;
 +            if q == first { break; }
 +        }
 +    }
 +    fn ehci_qh(&mut self, q: u32) {
-+        let ep = self.read32(q + 4);
-+        let mut tok = self.read32(q + 0x18);
++        let ep = self.le32(q + 4);
++        let mut tok = self.le32(q + 0x18);
 +        if tok & 0x40 != 0 { return; }
 +        if tok & 0x80 == 0 { // advance to the next qTD and load the overlay
-+            let mut nx = self.read32(q + 0x10);
-+            let alt = self.read32(q + 0x14);
-+            if tok >> 16 & 0x7fff != 0 && alt & 1 == 0 && self.read32(q + 0xc) != 0 { nx = alt; }
++            let mut nx = self.le32(q + 0x10);
++            let alt = self.le32(q + 0x14);
++            if tok >> 16 & 0x7fff != 0 && alt & 1 == 0 && self.le32(q + 0xc) != 0 { nx = alt; }
 +            if nx & 1 != 0 { return; }
-+            let t = self.read32((nx & !31) + 8);
++            let t = self.le32((nx & !31) + 8);
 +            if t & 0x80 == 0 { return; }
-+            self.write32(q + 0xc, nx & !31);
-+            for i in 0..8 { if i != 2 { let v = self.read32((nx & !31) + i * 4); self.write32(q + 0x10 + i * 4, v); } }
++            self.set_le32(q + 0xc, nx & !31);
++            for i in 0..8 { if i != 2 { let v = self.le32((nx & !31) + i * 4); self.set_le32(q + 0x10 + i * 4, v); } }
 +            tok = if ep & 0x4000 != 0 { t } else { (t & 0x7fff_ffff) | (tok & 0x8000_0000) };
 +        }
 +        let (addr, num, mps) = (ep as u8 & 0x7f, ep >> 8 & 15, (ep >> 16 & 0x7ff) as usize);
 +        let pid = tok >> 8 & 3;
 +        let mut left = (tok >> 16 & 0x7fff) as usize;
-+        let mut pos = ((tok >> 12 & 7) as usize) * 4096 + (self.read32(q + 0x1c) & 0xfff) as usize;
++        let mut pos = ((tok >> 12 & 7) as usize) * 4096 + (self.le32(q + 0x1c) & 0xfff) as usize;
 +        let mut st = 0u32; let mut done = false;
 +        for _ in 0..64 {
 +            let n = left.min(mps); let tog = tok >> 31 != 0;
 +            let mut d = vec![0u8; n];
 +            if pid != 1 { self.ehci_copy(q, pos, &mut d, false); }
-+            let s = &mut self.ehci.stick;
-+            let alive = addr == s.addr && s.img.is_some() && self.ehci.port[1] & 4 != 0;
++            let e = &mut self.ehci; let two = e.two.img.is_some() && e.two.addr == addr && e.port[0] & 4 != 0;
++            if two && e.stick.addr == addr && e.port[1] & 4 != 0 { println!("USB two devices answer at address {}", addr); }
++            let up = two || e.port[1] & 4 != 0; let s = if two { &mut e.two } else { &mut e.stick };
++            let alive = addr == s.addr && s.img.is_some() && up;
 +            let r = if !alive { None } else { Some(match (num, pid) {
 +                (0, 2) => { if tog || n != 8 { Rx::Stall } else if s.setup(&d) { Rx::Data(vec![]) } else { Rx::Stall } }
 +                (0, 1) => { let k = s.ctl.len().min(mps); let r: Vec<u8> = s.ctl.drain(..k).collect(); if let (true, Some(a)) = (r.is_empty(), s.new_addr.take()) { s.addr = a; } Rx::Data(r) }
@@ -726,10 +778,10 @@ index 05b4565..04de1f3 100644
 +            if done { break; }
 +        }
 +        tok = tok & 0x8000_8f00 | (left as u32) << 16 | ((pos / 4096) as u32).min(4) << 12 | if done { st } else { 0x80 };
-+        let b0 = self.read32(q + 0x1c) & !0xfff | (pos as u32 & 0xfff);
-+        self.write32(q + 0x1c, b0); self.write32(q + 0x18, tok);
++        let b0 = self.le32(q + 0x1c) & !0xfff | (pos as u32 & 0xfff);
++        self.set_le32(q + 0x1c, b0); self.set_le32(q + 0x18, tok);
 +        if done {
-+            let cur = self.read32(q + 0xc); self.write32(cur + 8, tok); self.ehci.xfers += 1;
++            let cur = self.le32(q + 0xc); self.set_le32(cur + 8, tok); self.ehci.xfers += 1;
 +            if tok & 0x8000 != 0 { self.ehci.sts |= 1; } if st != 0 { self.ehci.sts |= 2; }
 +        }
 +    }
@@ -737,7 +789,7 @@ index 05b4565..04de1f3 100644
 +        let mut i = 0;
 +        while i < d.len() {
 +            let n = (d.len() - i).min(4096 - pos % 4096);
-+            let a = (self.read32(q + 0x1c + (pos / 4096) as u32 * 4) & !0xfff) + (pos % 4096) as u32;
++            let a = (self.le32(q + 0x1c + (pos / 4096) as u32 * 4) & !0xfff) + (pos % 4096) as u32;
 +            if to_ram { self.dma_write(a, &d[i..i + n]); } else { self.dma_read(a, &mut d[i..i + n]); }
 +            i += n; pos += n;
 +        }
@@ -925,6 +977,177 @@ index 11262e3..2891529 100644
          otp
      }
  }
+diff --git a/core/src/dev/ohci.rs b/core/src/dev/ohci.rs
+index 82ed5db..4118d78 100644
+--- a/core/src/dev/ohci.rs
++++ b/core/src/dev/ohci.rs
+@@ -1,76 +1,104 @@
+-
++//! OHCI host controller (big-endian, as Hollywood wires it). OHCI#0 has the two outer ports; a PS3
++//! controller (DualShock 3) sits on port 0 while the file named by WII_PAD exists: 16 bytes of its
++//! report in hex. Control list and interrupt table only. Hangs like the real one when a control
++//! list gets new work after a transfer without having seen an empty endpoint in between.
++use crate::bus::*;
+ use crate::bus::prim::*;
+ use crate::bus::mmio::*;
+ use crate::bus::task::*;
++use std::time::Instant;
+ 
++enum Rx { Data(Vec<u8>), Nak, Stall }
+ #[derive(Default)]
+-pub struct OhcInterface {
+-    pub idx: usize,
+-
+-    pub rev: u32,
+-    pub ctrl: u32,
+-    pub cmd_status: u32,
+-    pub int_status: u32,
+-    pub int_en: u32,
+-    pub int_dis: u32,
+-
+-    pub hcca: u32,
+-    pub ed_period_current: u32,
+-    pub ed_ctrl_head: u32,
+-    pub ed_ctrl_current: u32,
+-    pub ed_bulk_head: u32,
+-    pub ed_bulk_current: u32,
+-    pub ed_done_head: u32,
+-
+-    pub frame_interval: u32,
+-    pub frame_remaining: u32,
+-    pub frame_number: u32,
+-    pub period_start: u32,
+-    pub ls_threshold: u32,
+-
+-    pub rh_desc_a: u32,
+-    pub rh_desc_b: u32,
+-    pub rh_status: u32,
+-    pub rh_port_status_a: u32,
+-    pub rh_port_status_b: u32,
+-
++struct Pad { path: Option<String>, addr: u8, new_addr: Option<u8>, conf: bool, awake: u8, ctl: Vec<u8>, out: Vec<u8>, want: Option<(u16, usize)>, rep: Vec<u8>, sent: u64 }
++impl Pad {
++    fn setup(&mut self, s: &[u8]) -> bool {
++        let (rt, rq, v, len) = (s[0], s[1], s[2] as u16 | (s[3] as u16) << 8, s[6] as usize | (s[7] as usize) << 8);
++        let mut r: Vec<u8> = vec![]; self.want = None; self.out.clear();
++        match (rt, rq) {
++            (0x80, 6) => r = match v >> 8 {
++                1 => vec![18, 1, 0, 2, 0, 0, 0, 64, 0x4c, 0x05, 0x68, 0x02, 0, 1, 1, 2, 0, 1],
++                2 => vec![9, 2, 41, 0, 1, 1, 0, 0x80, 250, 9, 4, 0, 0, 2, 3, 0, 0, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 0x94, 0, 7, 5, 2, 3, 64, 0, 1, 7, 5, 0x81, 3, 64, 0, 1],
++                _ => return false },
++            (0, 5) => self.new_addr = Some(v as u8),
++            (0, 9) => self.conf = v == 1,
++            (0xa1, 1) if v == 0x3f2 => { r = vec![0xf2, 0xff, 0xff, 0, 1, 2, 3, 4, 5, 0, 3, 0x50, 0x81, 0xd8, 1, 0x8a, 0x13]; self.awake |= 1; }
++            (0xa1, 1) if v == 0x3f5 => r = vec![1, 0, 1, 2, 3, 4, 5, 6],
++            (0x21, 9) => self.want = Some((v, len)),
++            _ => return false }
++        r.truncate(len); self.ctl = r; true
++    }
++    fn wrote(&mut self) { if let Some((v, n)) = self.want { if self.out.len() == n { println!("PAD report {:04x} = {:02x?}", v, self.out); if v == 0x3f4 && self.out[..2] == [0x42, 0x0c] { self.awake |= 2; } self.want = None; } } }
+ }
+-
++#[derive(Default)]
++pub struct OhcInterface { pub idx: usize, ctrl: u32, cmd: u32, sts: u32, hcca: u32, head: u32, cur: u32, bulk: u32, fmi: u32, per: u32, rha: u32, rhb: u32, port: [u32; 2], frame: u32, tick: u32, last: Option<Instant>, used: bool, hung: bool, start: bool, pad: Pad }
++impl OhcInterface { pub fn new(idx: usize) -> Self { OhcInterface { idx, ..Default::default() } } }
+ impl MmioDevice for OhcInterface {
+     type Width = u32;
+     fn read(&mut self, off: usize) -> BusPacket {
+-        let val = match off {
+-            0x00 => 0x0000_0110,
+-            // NOTE: Everything is wired to 0 in skyeye; good enough for now
+-            0x04 |
+-            0x08 |
+-            0x48 |
+-            0x4c |
+-            0x50 => 0,
+-
+-            _ => panic!("OHCI#{} read at {:x} unimpl", self.idx, off),
+-        };
+-        println!("OH{} read {:08x} at {:x}", self.idx, val, off);
+-        BusPacket::Word(val)
++        BusPacket::Word(match off {
++            0 => 0x10, 4 => self.ctrl, 8 => self.cmd, 0xc => self.sts, 0x10 | 0x14 => 0, 0x18 => self.hcca, 0x20 => self.head, 0x24 => self.cur, 0x28 => self.bulk, 0x34 => self.fmi, 0x3c => self.frame & 0xffff,
++            0x40 => self.per, 0x48 => self.rha | 2, 0x4c => self.rhb, 0x50 => 0, 0x54 | 0x58 => self.port[(off - 0x54) / 4], _ => panic!("OHCI#{} read at {:x} unimpl", self.idx, off) })
+     }
+-    fn write(&mut self, off: usize, val: u32) -> Option<BusTask> {
+-        println!("OH{} write {:08x} at {:x}", self.idx, val, off);
++    fn write(&mut self, off: usize, v: u32) -> Option<BusTask> {
+         match off {
+-            0x04 => self.ctrl = val,
+-            0x08 => self.cmd_status = val,
+-            0x0c => self.int_status = val,
+-            0x10 => self.int_en = val,
+-            0x14 => self.int_dis = val,
+-            0x18 => self.hcca = val,
+-            0x20 => self.ed_ctrl_head = val,
+-            0x28 => self.ed_bulk_head = val,
+-            0x34 => self.frame_interval = val,
+-            0x40 => self.period_start = val,
+-            0x48 => self.rh_desc_a = val,
+-            0x4c => self.rh_desc_b = val,
+-            0x50 => self.rh_status = val,
+-            _ => panic!("OHCI#{} write {:08x} at {:x} unimpl", self.idx, val, off),
+-        }
++            4 => self.ctrl = v,
++            8 => { if v & 1 != 0 { let (i, p, port) = (self.idx, std::mem::take(&mut self.pad), self.port); *self = OhcInterface::default(); self.idx = i; self.pad = p; self.port = port; } if v & 2 != 0 { self.cmd |= 2; self.start = true; } }
++            0xc => self.sts &= !v, 0x10 | 0x14 => {}, 0x18 => self.hcca = v & !0xff, 0x20 => self.head = v & !15, 0x24 => self.cur = v & !15, 0x28 => self.bulk = v, 0x34 => self.fmi = v,
++            0x40 => self.per = v, 0x48 => self.rha = v, 0x4c => self.rhb = v, 0x50 => {},
++            0x54 | 0x58 => { let p = &mut self.port[(off - 0x54) / 4]; *p &= !(v & 0x1f0000);
++                if v & 0x10 != 0 && *p & 1 != 0 { *p |= 0x100002; self.pad.addr = 0; self.pad.conf = false; self.pad.awake = 0; }
++                if v & 1 != 0 { *p &= !2; } }
++            _ => panic!("OHCI#{} write {:08x} at {:x} unimpl", self.idx, v, off) }
+         None
+     }
+ }
++impl Bus {
++    pub fn step_ohci(&mut self) {
++        self.ohci0.tick += 1; if self.ohci0.tick % 256 != 0 { return; }
++        let now = Instant::now(); let o = &mut self.ohci0;
++        if let Some(l) = o.last { if now.duration_since(l).as_micros() < 1000 { return; } }
++        o.last = Some(now); o.frame += 1; let f = o.frame;
++        if f == 1 { o.pad.path = std::env::var("WII_PAD").ok(); }
++        if f % 4 == 1 {
++            let t = o.pad.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
++            self.ehci.companion(t.is_some());
++            let there = t.is_some() && self.ehci.owner(0); let o = &mut self.ohci0;
++            if let Some(t) = t { let t: String = t.chars().filter(|c| c.is_ascii_hexdigit()).collect(); let r: Vec<u8> = (0..t.len() / 2).filter_map(|i| u8::from_str_radix(&t[i * 2..i * 2 + 2], 16).ok()).collect(); if r.len() == 16 { o.pad.rep = r; } }
++            if there != (o.port[0] & 1 != 0) { println!("PAD {}", if there { "plugged in" } else { "gone" }); o.port[0] = if there { 0x10101 } else { 0x10100 }; o.pad.addr = 0; o.pad.conf = false; }
++        }
++        let o = &mut self.ohci0; if o.ctrl & 0xc0 != 0x80 { return; }
++        let (hcca, ctrl, head) = (o.hcca, o.ctrl, o.head);
++        if ctrl & 4 != 0 && hcca != 0 { let mut e = self.le32(hcca + (f & 31) * 4) & !15; let mut n = 0; while e != 0 && n < 8 { self.ohci_ed(e, true); e = self.le32(e + 12) & !15; n += 1; } }
++        if ctrl & 0x10 != 0 && self.ohci0.cmd & 2 != 0 && head != 0 {
++            let (t, h) = (self.le32(head + 4) & !15, self.le32(head + 8) & !15);
++            let o = &mut self.ohci0;
++            if o.start { o.start = false; if t == h { o.used = false; } else if o.used && !o.hung { o.hung = true; println!("PAD OHCI control list hung, as on a real Wii"); } }
++            if o.hung { return; }
++            let mut more = false; for _ in 0..4 { if self.ohci_ed(head, false) { more = true; } else { break; } }
++            if more { self.ohci0.used = true; } let (t, h) = (self.le32(head + 4) & !15, self.le32(head + 8)); if t == h & !15 || h & 1 != 0 { self.ohci0.cmd &= !2; }
++        }
++    }
++    /// One descriptor of an endpoint; true if it was finished.
++    fn ohci_ed(&mut self, e: u32, periodic: bool) -> bool {
++        let (info, tail, head) = (self.le32(e), self.le32(e + 4) & !15, self.le32(e + 8));
++        if info & 0x4000 != 0 || head & 1 != 0 || head & !15 == tail { return false; }
++        let t = head & !15; let (ti, at, next, end) = (self.le32(t), self.le32(t + 4), self.le32(t + 8), self.le32(t + 12));
++        let dir = if info >> 11 & 3 != 0 && info >> 11 & 3 != 3 { info >> 11 & 3 } else { ti >> 19 & 3 };
++        let (mps, len) = ((info >> 16 & 0x7ff) as usize, if at == 0 { 0 } else { (end - at + 1) as usize });
++        let mut d = vec![0u8; len.min(mps)]; if dir != 2 && len > 0 { self.dma_read(at, &mut d); }
++        let o = &mut self.ohci0; let p = &mut o.pad; let ep = info >> 7 & 15;
++        let r = if o.port[0] & 2 == 0 || info & 0x7f != p.addr as u32 { None } else { Some(match (ep, dir) {
++            (0, 0) => if d.len() == 8 && p.setup(&d) { Rx::Data(vec![]) } else { Rx::Stall },
++            (0, 1) => { p.out.extend(&d); p.wrote(); Rx::Data(vec![]) }
++            (0, 2) => { let k = p.ctl.len().min(d.len()); let r = p.ctl.drain(..k).collect::<Vec<u8>>(); if len == 0 { if let Some(a) = p.new_addr.take() { p.addr = a; } } Rx::Data(r) }
++            (1, 2) if p.conf && periodic => if p.awake == 3 && p.rep.len() == 16 { let mut r = p.rep.clone(); r.resize(49, 0); r[0] = 1; p.sent += 1; if p.sent % 500 == 1 { println!("PAD sent {} reports", p.sent); } Rx::Data(r) } else { Rx::Nak },
++            _ => Rx::Stall }) };
++        let (cc, n) = match r { None => (5, 0), Some(Rx::Nak) => return false, Some(Rx::Stall) => (4, 0), Some(Rx::Data(r)) => { if dir == 2 && !r.is_empty() { self.dma_write(at, &r); (0, r.len()) } else { (0, d.len()) } } };
++        let whole = n == len; let short = dir == 2 && n < mps;
++        if cc == 0 && !whole && !short { self.set_le32(t + 4, at + n as u32); return true; }          // more packets
++        self.set_le32(t, ti & 0x0fff_ffff | cc << 28); self.set_le32(t + 4, if whole { 0 } else { at + n as u32 });
++        let bad = (cc != 0 || (!whole && ti & 0x40000 == 0)) as u32;
++        self.set_le32(e + 8, next & !15 | head & 2 ^ 2 | bad); self.ohci0.sts |= 2; true
++    }
++}
 diff --git a/core/src/dev/sdhc.rs b/core/src/dev/sdhc.rs
 index e935d6b..ebba21d 100644
 --- a/core/src/dev/sdhc.rs
@@ -1187,11 +1410,26 @@ index 5d17c48..35321aa 100644
          println!("Dumped memory to {} ({:?})", filename, res);
      }
  }
+diff --git a/core/src/topo.rs b/core/src/topo.rs
+index 2e6da7d..dc960c0 100644
+--- a/core/src/topo.rs
++++ b/core/src/topo.rs
+@@ -52,8 +52,8 @@ impl SystemDevice {
+             aes: AesInterface::new(),
+             sha: ShaInterface::new(),
+             ehci: EhcInterface::new(),
+-            ohci0: OhcInterface { idx: 0, ..Default::default() },
+-            ohci1: OhcInterface { idx: 1, ..Default::default() },
++            ohci0: OhcInterface::new(0),
++            ohci1: OhcInterface::new(1),
+             sd0: SDInterface::default(),
+             sd1: WLANInterface::default(),
+         }
 diff --git a/tui/src/main.rs b/tui/src/main.rs
-index 482c9ba..a0f874f 100644
+index 482c9ba..6696481 100644
 --- a/tui/src/main.rs
 +++ b/tui/src/main.rs
-@@ -53,13 +53,26 @@ fn main() {
+@@ -53,13 +53,33 @@ fn main() {
          BackendType::Interpreter => {
              Builder::new().name("EmuThread".to_owned()).spawn(move || {
                  let mut back = InterpBackend::new(emu_bus);
@@ -1204,6 +1442,13 @@ index 482c9ba..a0f874f 100644
 +                        while b.rd(ironic_core::bridge::READY) == 0 { std::thread::sleep(std::time::Duration::from_millis(10)); }
 +                    }
 +                    back.bus.write().unwrap().dma_write(0x1100_0000, &img);
++                    // As ArmbootNow leaves it: ppcboot.elf in memory, with a header.
++                    if let Ok(p) = std::env::var("RAM_ELF") {
++                        let mut e = std::fs::read(&p).expect("RAM_ELF"); while e.len() % 4 != 0 { e.push(0); }
++                        let sum = e.chunks(4).fold(0u32, |s, c| s.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]])));
++                        let mut h = vec![0u8; 32]; h[..4].copy_from_slice(&0x57345731u32.to_be_bytes()); h[4..8].copy_from_slice(&(e.len() as u32).to_be_bytes()); h[8..12].copy_from_slice(&sum.to_be_bytes());
++                        let mut b = back.bus.write().unwrap(); b.dma_write(0x111f_ffe0, &h); b.dma_write(0x1120_0000, &e);
++                    }
 +                    back.cpu.write_exec_pc(0x1100_0000 + hdr);
 +                    back.boot_status = BootStatus::UserKernel;
 +                }

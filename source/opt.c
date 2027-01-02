@@ -9,18 +9,24 @@
 //   gx=0                  draw everything in software
 //   shade=0|1|2           software GPU: every pixel, 2x1 or 2x2 pixels of a 3D triangle share a shader run
 //   aa=0|1                software GPU: run the title's own edge smoothing (FXAA) too; slow
+//   tv=0|1|2|3            the TV is 16:9, 4:3, the picture fills its height, or all of a 16:9 TV (softer)
+//   stick=0|1|2           Nunchuk: 0 as the title needs it, 1 walks, 2 moves the camera
 //   drc fps ab dpad catchup = 0|1    as in the menu
 //   storage=sd|usb  swapdisk=sd|usb           only in wiiu4wii.cfg
+//   video=auto|480i       480i even with a component cable, for a TV that takes nothing else; only in wiiu4wii.cfg
 #include "cafe.h"
 #include <ogc/cache.h>
 #include <sys/stat.h>
 #include "opt.h"
-Options g_opt = { .swap = SWAP_AUTO, .fast = true, .every = 0, .width = 432, .catchup = true,
+#ifndef TVDEF
+#define TVDEF 0
+#endif
+Options g_opt = { .tv = TVDEF, .swap = SWAP_AUTO, .fast = true, .every = 0, .width = 432, .catchup = true,
 #ifdef SOFTDRAW
     .shade = 1, .gx = true
 #endif
 }, g_opt_all;
-bool g_store_usb, g_swap_sd;
+bool g_store_usb, g_swap_sd, g_480i;
 static Options s_was; static bool s_own;
 static char s_root[8];
 static const struct { const char *name; bool *v; } BOOLS[] = {
@@ -38,30 +44,37 @@ static bool rd_cfg(const char *path) {
         bool old = !strcmp(l, "drawevery");               // up to 0.7, where 30 was what everybody had
         if (old || !strcmp(l, "draw")) { g_opt.every = atoi(v); if (g_opt.every < 0 || (old && g_opt.every == 30)) g_opt.every = 0; }
         if (!strcmp(l, "width")) { g_opt.width = atoi(v); if (g_opt.width < 64 || g_opt.width > 432) g_opt.width = 432; }
+        if (!strcmp(l, "tv")) { g_opt.tv = atoi(v); if (g_opt.tv < 0 || g_opt.tv > 3) g_opt.tv = 0;
+#ifdef TVFORCE
+            g_opt.tv = TVFORCE;             // for measuring: whatever was saved
+#endif
+        }
+        if (!strcmp(l, "stick")) { g_opt.stick = atoi(v); if (g_opt.stick < 0 || g_opt.stick > 2) g_opt.stick = 0; }
 #ifdef SOFTDRAW
         if (!strcmp(l, "shade")) { g_opt.shade = atoi(v); if (g_opt.shade < 0 || g_opt.shade > 2) g_opt.shade = 1; }
 #endif
         if (!strcmp(l, "storage")) g_store_usb = *v == 'u';
         if (!strcmp(l, "swapdisk")) g_swap_sd = *v == 's';
+        if (!strcmp(l, "video")) g_480i = *v == '4';
         for (int i = 0; i < sizeof BOOLS / sizeof *BOOLS; i++) if (!strcmp(l, BOOLS[i].name)) *BOOLS[i].v = *v == '1';
     }
     fclose(f); return true;
 }
 static bool wr_cfg(const char *path, bool menu) {
     FILE *f = fopen(path, "w"); if (!f) return false;
-    fprintf(f, "swap=%s\ndraw=%d\nwidth=%d\n", g_opt.swap == SWAP_OFF ? "off" : g_opt.swap == SWAP_FORCE ? "force" : "auto", g_opt.every, g_opt.width);
+    fprintf(f, "swap=%s\ndraw=%d\nwidth=%d\ntv=%d\nstick=%d\n", g_opt.swap == SWAP_OFF ? "off" : g_opt.swap == SWAP_FORCE ? "force" : "auto", g_opt.every, g_opt.width, g_opt.tv, g_opt.stick);
 #ifdef SOFTDRAW
     fprintf(f, "shade=%d\n", g_opt.shade);
 #endif
     for (int i = 0; i < sizeof BOOLS / sizeof *BOOLS; i++) fprintf(f, "%s=%d\n", BOOLS[i].name, *BOOLS[i].v);
-    if (menu) fprintf(f, "storage=%s\nswapdisk=%s\n", g_store_usb ? "usb" : "sd", g_swap_sd ? "sd" : "usb");
+    if (menu) fprintf(f, "storage=%s\nswapdisk=%s\nvideo=%s\n", g_store_usb ? "usb" : "sd", g_swap_sd ? "sd" : "usb", g_480i ? "480i" : "auto");
     return !fclose(f);
 }
 void opt_load(const char *root) {
     char p[64]; snprintf(s_root, sizeof s_root, "%s", root);
     snprintf(p, sizeof p, "%s/wiiu/wiiu4wii.cfg", root);
     if (!rd_cfg(p)) { snprintf(p, sizeof p, "%s/wiiu/wiicafe.cfg", root); rd_cfg(p); }     // its name up to 0.5
-    g_opt_all = g_opt;
+    g_opt_all = g_opt; video_mode();
 }
 void opt_save_menu(void) {
     char p[64]; if (!*s_root) return;

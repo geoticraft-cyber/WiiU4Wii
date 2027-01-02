@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <ogc/cache.h>
+#include <ogc/lwp_watchdog.h>
 #ifdef ARMBOOT
 #include "starlet_io.h"
 #endif
@@ -13,7 +14,7 @@
 #include "opt.h"
 
 #define NAME "WiiU4Wii"
-#define VERSION "0.002"
+#define VERSION "0.003"
 VmExtent g_ext[256] ATTRIBUTE_ALIGN(32); int g_next, g_swapdev; u32 g_ram;
 
 // ---- the text screen ------------------------------------------------------
@@ -29,19 +30,11 @@ VmExtent g_ext[256] ATTRIBUTE_ALIGN(32); int g_next, g_swapdev; u32 g_ram;
 #define B_A(s) GREEN s WHITE
 #define B_B(s) RED s WHITE
 #define B_(s)  YELLOW s WHITE
-#ifdef ARMBOOT                                         // GameCube pad only
-#define N_1 "Y"
-#define N_2 "X"
-#define N_M "L"
-#define N_P "R"
-#define N_QUIT "Start + Z"
-#else
 #define N_1 "1"
 #define N_2 "2"
 #define N_M "(-)"
 #define N_P "(+)"
 #define N_QUIT "HOME"
-#endif
 static const u32 COLOUR[8] = { 0, 0, 0x55ff55ff, 0xff5555ff, 0xffff55ff, 0x55ffffff, 0xaaaa00ff, 0xffffffff };
 static char s_ch[ROWS][COLS + 1]; static u8 s_col[ROWS][COLS]; static int s_x, s_y, s_c;
 static void clear(void) { memset(s_ch, 0, sizeof s_ch); s_x = s_y = 0; s_c = 7; }
@@ -97,11 +90,14 @@ static void scan(const char *dir, int depth) {
         if (e->d_name[0] == '.') continue;
         char p[256]; struct stat st;
         if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p || stat(p, &st)) continue;
-        if (S_ISDIR(st.st_mode)) { if (depth < 2) scan(p, depth + 1); continue; }
+        if (S_ISDIR(st.st_mode)) { if (depth >= 0 && depth < 2) scan(p, depth + 1); continue; }
         const char *x = strrchr(p, '.');
-        if (!x || (strcasecmp(x, ".wuhb") && strcasecmp(x, ".rpx"))) continue;
+        if (!x || (!disc_is(p) && (depth < 0 || (strcasecmp(x, ".wuhb") && strcasecmp(x, ".rpx"))))) continue;
         Title t;
-        if (!title_open(&t, p)) continue;
+        if (!title_open(&t, p)) {                      // a game that cannot be read is shown too, with the reason
+            if (!disc_is(p)) continue;
+            LOG("%s: %s", p, g_disc_why); char w[160]; snprintf(w, sizeof w, "%.40s (%s)", e->d_name, g_disc_why); strcpy(s_list[s_n].path, p); plain(s_list[s_n++].name, sizeof s_list->name, w); continue;
+        }
         strcpy(s_list[s_n].path, p); plain(s_list[s_n++].name, sizeof s_list->name, t.title);
         title_close(&t);
     }
@@ -109,7 +105,7 @@ static void scan(const char *dir, int depth) {
 }
 static const char *dir(void) { return g_store_usb ? "usb:/wiiu/apps" : "sd:/wiiu/apps"; }
 static int by_name(const void *a, const void *b) { return strcasecmp((const char *)a + 256, (const char *)b + 256); }
-static void rescan(void) { s_n = 0; scan(dir(), 0); qsort(s_list, s_n, sizeof *s_list, by_name); LOG("%d titles in %s", s_n, dir()); }
+static void rescan(void) { s_n = 0; scan(dir(), 0); scan(g_store_usb ? "usb:/wiiu" : "sd:/wiiu", -1); scan(g_store_usb ? "usb:/wiiu/games" : "sd:/wiiu/games", -1); qsort(s_list, s_n, sizeof *s_list, by_name); LOG("%d titles in %s", s_n, dir()); }
 
 // ---- the swap file ----------------------------------------------------------
 #ifdef ARMBOOT
@@ -190,7 +186,7 @@ static const char *const PAGE[] = { "GENERAL", "GRAPHICS", "MEMORY", "CORE" };
 #else
 #define SOFT 0
 #endif
-static const int NROW[NPAGE] = { 2, 2 + 3 * SOFT, 1, 2 };
+static const int NROW[NPAGE] = { 4, 2 + 3 * SOFT, 1, 2 };
 static int s_page;                                    // kept when B on the controls screen comes back here
 static const int EVERY[] = { 0, 1, 2, 5, 10, 30, 60, 300 }, WIDTH[] = { 432, 320, 216 };
 static const char *const SWAP[] = { "OFF", "AUTO", "FORCE (FOR TESTS)" }, *const ONOFF[] = { "OFF", "ON" };
@@ -203,7 +199,8 @@ static int options(const char *name, bool own) {
         case 0:
             value(1, "SCREEN", g_opt.drc ? "WII U GAMEPAD" : "TV", "which picture is shown");
             value(2, "SHOW FPS", ONOFF[g_opt.fps], "frames of the title per second");
-            say(WHITE "\n    VIDEO          : %s, 640x480, not widened\n", g_prog ? "480p" : "480i");
+            value(3, "TV SHAPE", g_opt.tv == 0 ? "16:9 (SHARP)" : g_opt.tv == 1 ? "4:3 (BLACK BARS)" : g_opt.tv == 2 ? "FILL HEIGHT" : "16:9 FULL (SOFTER)", "how your TV shows the Wii");
+            value(4, "VIDEO", !g_cable ? "480I (AV CABLE)" : g_480i ? "480I" : "480P", !g_cable ? "480p needs a component cable" : "for every title; 480I for old TVs");
             break;
         case 1:
 #ifdef SOFTDRAW
@@ -240,6 +237,8 @@ static int options(const char *name, bool own) {
         switch (s_page * 10 + s_sel + (s_page == 1 && !SOFT)) {
         case 1: g_opt.drc = !g_opt.drc; break;
         case 2: g_opt.fps = !g_opt.fps; break;
+        case 3: g_opt.tv = turn(g_opt.tv, 4, by); break;
+        case 4: if (g_cable) { g_480i = !g_480i; video_mode(); opt_save_menu(); } break;
 #ifdef SOFTDRAW
         case 11: g_opt.gx = !g_opt.gx; break;
         case 14: g_opt.shade = turn(g_opt.shade, 3, by); break;
@@ -253,17 +252,29 @@ static int options(const char *name, bool own) {
         }
     }
 }
+#ifdef ARMBOOT
+#define NCTL 4
+#else
+#define NCTL 3
+#endif
 static int controls(const char *name) {
     s_sel = 0; released();
     for (;;) {
         clear(); cursor(0); say("LAUNCH GAME      (" B_A("A") "%s: Launch | " B_B("B") "%s: Back)\n" WHITE "    %.60s\n\n    " CYAN "-- CONTROLS --" WHITE "\n\n", s_sel ? "" : OCHRE, s_sel ? "" : OCHRE, name);
         value(1, "BUTTONS", g_opt.ab ? "A/B X/Y SWAPPED" : "STANDARD", "swapped: A acts as B, X as Y");
         value(2, "D-PAD", g_opt.dpad ? "ALSO LEFT STICK" : "STANDARD", "if a title only reads the stick");
+#ifdef ARMBOOT
+        static const char *const STICK[] = { "BY TITLE", "WALK", "CAMERA" }; bool cam = g_opt.stick ? g_opt.stick == 2 : camera_title(name);
+        value(3, "NUNCHUK STICK", STICK[g_opt.stick], cam ? "now: camera, D-pad walks" : "now: walks");
+#endif
         say(WHITE "\n    " CYAN "%-20s %-20s" WHITE "\n", "WII U GAMEPAD", "GAMECUBE PAD");
         static const char *const M[][2] = { { "A B X Y", "A B X Y" }, { "D-pad, left stick", "D-pad, stick" }, { "Right stick", "C-stick" }, { "ZL ZR (L R)", "L R (with Z held)" }, { "+", "Start" }, { "Swap TV / GamePad", "Z" }, { "Leave the title", "Start + Z" } };
 #ifdef ARMBOOT
-        for (int i = 0; i < 7; i++) say("    %-20s %s\n", M[i][0], M[i][1]);
-        say("\n    Wii Remotes need the IOS version (Homebrew Channel).\n");
+        static const char *const R[2][11] = { { "A", "B", "1", "Z", "C", "-", "2", "-", "+", "D-pad", "Nunchuk stick" }, { "A", "1", "C", "-", "2", "-", "B", "Z", "+", "-", "D-pad" } };
+        static const char *const W[11] = { "A", "B", "X", "Y", "R", "L", "ZR", "ZL", "+  (- is -)", "D-pad", "Left stick" }, *const G[11] = { "A", "B", "X", "Y", "Z + R", "Z + L", "R", "L", "Start", "D-pad", "Stick" };
+        s_y--; memset(s_ch[s_y], 0, COLS); s_x = 0; say(CYAN "    %-16s %-24s %s" WHITE "\n", "WII U GAMEPAD", "WII REMOTE + NUNCHUK", "GAMECUBE PAD");
+        for (int i = 0; i < 11; i++) say("    %-16s %-24s %s\n", i == 8 && cam ? "+" : W[i], R[cam][i], G[i]);
+        say("    %-16s %-24s %s\n    %-16s %-24s %s\n", "Right stick", cam ? "Nunchuk stick" : "-", "C-stick", "TV / GamePad", "- and + together", "Z");
 #else
         static const char *const R[] = { "2 1 A -", "D-pad", "-", "-", "+", "2 with a Nunchuk", "HOME" };
         s_y--; s_x = 45; memset(s_ch[s_y] + 4, ' ', 41); s_x = 4; say(CYAN "%-20s %-20s %s" WHITE "\n", "WII U GAMEPAD", "GAMECUBE PAD", "WII REMOTE, SIDEWAYS");
@@ -273,36 +284,115 @@ static int controls(const char *name) {
         footer("INGAME: Press " B_(N_QUIT) " to leave the title"); show();
         u32 k = pressed();
         if (k & K_EXIT) return LEAVE; if (k & K_B) return BACK;
-        if (k & K_UP) s_sel = turn(s_sel, 3, -1); if (k & K_DOWN) s_sel = turn(s_sel, 3, 1);
+        if (k & K_UP) s_sel = turn(s_sel, NCTL, -1); if (k & K_DOWN) s_sel = turn(s_sel, NCTL, 1);
+#ifdef ARMBOOT
+        if ((k & K_A) && !s_sel && !input_ready()) { menu_say("Controller", RED "    Please plug a Nunchuk into the Wii Remote." WHITE " Games need it."); for (int i = 0; i < 150 && !input_ready(); i++) VIDEO_WaitVSync(); released(); continue; }
+        if (s_sel == 3 && k & (K_LEFT | K_RIGHT)) g_opt.stick = turn(g_opt.stick, 3, k & K_LEFT ? -1 : 1);
+#endif
         if ((k & K_A) && !s_sel) return NEXT;
         if (k & (K_LEFT | K_RIGHT)) { if (s_sel == 1) g_opt.ab = !g_opt.ab; if (s_sel == 2) g_opt.dpad = !g_opt.dpad; }
     }
 }
 
 // ---- the list ------------------------------------------------------------------------
-#define FOOT 8
+#define FOOT 9
 #define PER (ROWS - 5 - FOOT - 1)
+#ifdef ARMBOOT
+static char s_check[78];
+static u32 usb_sum(u8 *a, u32 K, int N, u32 lba, u32 *sum, bool *ok, u32 *bad, bool cmp) {     // KB/s
+    u64 t = 0; for (int i = 0; i < N; i++) { u64 t0 = gettime(); *ok &= g_disk_usb.readSectors(lba + i * (K / 512), K / 512, a); t += gettime() - t0; u32 h = 0; for (int k = 0; k < K / 4; k++) h = (h << 1 | h >> 31) ^ ((u32 *)a)[k]; if (cmp) *bad += sum[i] != h; else sum[i] = h; }
+    return N * (K / 1024) * 1000ull / (ticks_to_millisecs(t) + 1);
+}
+static void usb_check(void) {                          // 2 MB read twice; 1 MB written to the swap file, whose content means nothing now, and read back
+    enum { K = 128 * 1024, N = 16 }; s_check[0] = 0; if (!s_usb) return;
+    u8 *a = aligned_alloc(32, K); if (!a) return; u32 sum[N], bad = 0, w = 0, lba = 8192; bool ok = true;
+    mail_call(NULL, MB_TURBO, 1, 0, 0, 0); u64 t; u32 rd = usb_sum(a, K, N, lba, sum, &ok, &bad, false), r2 = usb_sum(a, K, N, lba, sum, &ok, &bad, true); bool turbo = false; if (r2 > rd) rd = r2;
+    if (ok && !bad && mail_call(NULL, MB_TURBO, 1, 0, 1, 0) == 1) {       // faster, if this controller and this drive get on with it: four times the same data, or not at all
+        bool fine = true; u32 wrong = 0; r2 = 0; for (int i = 0; i < 4; i++) { u32 r = usb_sum(a, K, N, lba, sum, &fine, &wrong, true); if (r > r2) r2 = r; }
+        turbo = fine && !wrong && r2 > rd && mail_call(NULL, MB_TURBO, 1, 0, 1, 0) == 1; LOG("USB park mode: %u KB/s, %u without, %u wrong", (unsigned)r2, (unsigned)rd, (unsigned)wrong);
+        if (turbo) rd = r2; else mail_call(NULL, MB_TURBO, 1, 0, 0, 0);
+    }
+    if (g_next > 0 && g_swapdev && g_ext[0].count >= N * (K / 512)) {
+        u32 at = g_ext[0].lba, seed = (u32)gettime() | 1; t = 0;
+        for (int i = 0; i < 8; i++) { u32 v = seed + i * 77777; for (int k = 0; k < K / 4; k++) ((u32 *)a)[k] = v = v * 1664525 + 1013904223; u64 t0 = gettime(); ok &= g_disk_usb.writeSectors(at + i * (K / 512), K / 512, a); t += gettime() - t0; }
+        w = 8 * (K / 1024) * 1000ull / (ticks_to_millisecs(t) + 1);
+        for (int i = 0; i < 8; i++) { memset(a, 0, K); ok &= g_disk_usb.readSectors(at + i * (K / 512), K / 512, a); u32 v = seed + i * 77777, d = 0; for (int k = 0; k < K / 4; k++) { v = v * 1664525 + 1013904223; d |= ((u32 *)a)[k] ^ v; } bad += !!d; }
+    }
+    free(a); char b[40] = ""; if (w) snprintf(b, sizeof b, ", writes %u.%u", (unsigned)w / 1024, (unsigned)(w % 1024) * 10 / 1024);
+    if (!ok || bad) snprintf(s_check, sizeof s_check, RED "USB check: %s, %u blocks wrong. Do not play, send a photo" WHITE, ok ? "BAD DATA" : "ERRORS", (unsigned)bad);
+    else snprintf(s_check, sizeof s_check, "USB: reads %u.%u%s MB/s%s, data check OK", (unsigned)rd / 1024, (unsigned)(rd % 1024) * 10 / 1024, b, turbo ? " (fast mode)" : "");
+    LOG("%s", s_check);
+}
+#endif
 void menu_init(bool sd, bool usb) {
     s_sd = sd; s_usb = usb; swap_find();
+#ifdef ARMBOOT
+    usb_check();
+#endif
     if (g_store_usb ? !usb : !sd) g_store_usb = usb;
     rescan();
     if (!s_n && sd && usb) { g_store_usb = !g_store_usb; rescan(); if (!s_n) { g_store_usb = !g_store_usb; } }   // start where the titles are
 }
+#ifdef ARMBOOT
+static char s_log[2048] ATTRIBUTE_ALIGN(32);
+static int fw_log(void) {                              // the firmware's messages; not for every picture
+    static int n; static u32 t; static char keep[2048];
+    if (!t || gettick() - t > secs_to_ticks(1) / 2) { t = gettick() | 1; n = mail_call(NULL, MB_LOG, 0, 0, sizeof s_log, MEM_VIRTUAL_TO_PHYSICAL(s_log)); DCInvalidateRange(s_log, sizeof s_log); if (n < 0) n = 0; if (n > (int)sizeof s_log - 1) n = sizeof s_log - 1; memcpy(keep, s_log, n); }
+    memcpy(s_log, keep, n); s_log[n] = 0; return n;
+}
+static u32 drive_changes(void) { Mail m; return mail_call(&m, MB_INFO, 0, 0, 0, 0) > 0 ? m.pad[0] : 0; }
+static void drives_again(bool all) {
+    Mail m; menu_say("Looking for drives ...", "");
+    if (s_usb) fatUnmount("usb:"); if (all) { if (s_sd) fatUnmount("sd:"); mail_call(NULL, MB_RESCAN, 0, 0, 0, 0); }
+    mail_call(NULL, MB_RESCAN, 1, 0, 0, 0); mail_call(&m, MB_INFO, 0, 0, 0, 0);
+    bool sd = all ? m.arg[0] && fatMount("sd", &g_disk_sd, 0, FAT_CACHE) : s_sd, usb = m.arg[1] && fatMount("usb", &g_disk_usb, 0, FAT_CACHE);
+    if (!sd && usb) fs_saves_on_usb();
+    if (sd || usb) opt_load(sd ? "sd:" : "usb:");
+    menu_init(sd, usb); released();
+}
+#endif
 bool menu_run(char *path, u32 size) {
     int sel = 0; released();
+#ifdef ARMBOOT
+    u32 changes = drive_changes(), ticks = 0;
+#endif
     for (;;) {
         int pages = s_n ? (s_n + PER - 1) / PER : 1, page = sel / PER;
-        clear(); say("\n" CYAN NAME WHITE " - " VERSION "   Current directory: %s\nSelect a Wii U title: (WUHB/RPX/game folders work)\n\n", s_sd || s_usb ? dir() : "none");
+        clear(); say("\n" CYAN NAME WHITE " - " VERSION "   Current directory: %s\nSelect a Wii U title: (WUA/WUX/WUHB/RPX/game folders)\n\n", s_sd || s_usb ? dir() : "none");
         for (int i = page * PER; i < s_n && i < (page + 1) * PER; i++) say("%s %s\n" WHITE, i == sel ? OCHRE ">" : " ", s_list[i].name);
-        if (!s_n) say("  No titles found. Copy them to %s\n", s_sd || s_usb ? dir() : "/wiiu/apps on an SD card.");
+        if (!s_n) {
+            if (s_sd || s_usb) {
+                say("  No titles found. Copy a game (.wua or .wux) to %.*s,\n  homebrew to %s\n", (int)strlen(dir()) - 5, dir(), dir());
+                char d[16]; snprintf(d, sizeof d, "%.*s", (int)strlen(dir()) - 5, dir()); DIR *f = opendir(d); int n = 0, len = 0;
+                if (!f) say("  There is no folder %s on this drive.\n", d);
+                else { say("  In %s:", d); for (struct dirent *e; (e = readdir(f)) && len < 50 && n < 5;) if (e->d_name[0] != '.') { say(" %.24s%s", e->d_name, "  "); len += strlen(e->d_name) + 3; n++; } say(n ? "\n" : " nothing\n"); closedir(f); }
+            } else say("  " RED "No SD card and no USB drive that can be read." WHITE "\n");
+#ifdef ARMBOOT
+            int i = fw_log(), l = 0;                                      // what the firmware saw: its last lines
+            while (i > 0) if (s_log[--i] == '\n' && ++l > 10) { i++; break; }
+            say("\n"); for (char *p = s_log + i, *e; *p; p = e) { e = strchr(p, '\n'); if (e) *e++ = 0; else e = p + strlen(p); say("%.76s\n", p); }
+            say("\n  " B_A("A") ": Look again\n");
+#endif
+        }
         at(ROWS - FOOT);
         say("--- Page %02d/%02d ---  " B_(N_M) ": Prev page | " B_(N_P) ": Next page\n\n", page + 1, pages);
         char b[64]; swap_state(b, sizeof b);
+#ifdef ARMBOOT
+        say("%s\n", *s_check ? s_check : "Runs Wii U games and homebrew on your Wii");
+#else
         say("Runs Wii U games and homebrew on your Wii\n");
+#endif
 #ifdef ARMBOOT
         say("Swap file: %s%s\n", g_next ? b : "none", !g_next ? "  (retail games need one of 1024 MB)" : swap_mb() < 1000 ? "  (too small for retail games: 1024 MB)" : "");
 #else
         say("Swap file: only in the BootMii version, which retail games need\n");
+#endif
+#ifdef ARMBOOT
+        static const char *const ST[] = { "Bluetooth does not answer yet", "press a button on it (or 1 and 2)", OCHRE "connected, please plug in the Nunchuk" WHITE, "connected, with Nunchuk" };
+        static const char *const KIND[] = { "", "Classic Controller: connected", "Wii U Pro Controller: connected" };
+        int st = remote(NULL), kd = input_kind(); if (st < 0 || st > 3) st = 0; if (kd == 1 || kd == 2) say("%s", KIND[kd]); else say("Wii Remote: %s", ST[st]);
+        // What the firmware last said about it, for when it does not work.
+        if (st < 2) { const char *w = st ? "remote: " : "bluetooth: "; int l = strlen(w), i = fw_log(); for (; i > 0; i--) if (!strncmp(s_log + i - 1, w, l) && (i == 1 || s_log[i - 2] == '\n')) { say("\n  last: %.*s", (int)strcspn(s_log + i - 1 + l, "\n"), s_log + i - 1 + l); break; } }
 #endif
         say("\nStorage: %s\n", !g_store_usb ? "[SD CARD]  (" N_2 ": Switch to USB)" : "[USB]      (" N_2 ": Switch to SD)");
 #ifdef ARMBOOT
@@ -321,6 +411,9 @@ bool menu_run(char *path, u32 size) {
             else { menu_say("Storage", g_store_usb ? RED "ERROR:" WHITE " No SD card mounted." : RED "ERROR:" WHITE " Could not mount USB device."); for (int i = 0; i < 90; i++) VIDEO_WaitVSync(); }
             released(); continue;
         }
+#ifdef ARMBOOT
+        if ((!s_n && k & K_A) || (++ticks % 30 == 0 && drive_changes() != changes)) { drives_again(k & K_A); changes = drive_changes(); sel = 0; continue; }
+#endif
         if (!s_n) continue;
         if ((k & K_UP) && sel) sel--;
         if ((k & K_DOWN) && sel < s_n - 1) sel++;

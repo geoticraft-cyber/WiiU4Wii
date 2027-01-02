@@ -19,7 +19,7 @@ u32 g_tbms = 60750;
 enum { PPCMSG, PPCCTRL, ARMMSG };
 enum { X1 = 1, Y2 = 2, Y1 = 4, IY1 = 0x10 };
 
-static Mail s_mail;
+static Mail s_mail; bool g_dead;
 static KThrQueue s_wait, s_busyq;
 static volatile bool s_done, s_busy;
 static u8 *s_bounce;                       // MEM2, for buffers the DMA cannot use
@@ -31,12 +31,13 @@ static void irq(u32 a, void *b) {
     IPC(PPCCTRL) = IY1 | Y2;
     ((vu32 *)0xCD000000)[12] = 1u << 30;   // acknowledge at the interrupt controller
 }
-int mail_call(Mail *out, u32 op, u32 dev, u32 lba, u32 count, u32 phys) {
+static int post(Mail *out, u32 op, u32 dev, u32 lba, u32 count, u32 phys, const void *key, const void *iv) {
     PPCIrqState st = PPCIrqLockByMsr();
     while (s_busy) KThrQueueBlock(&s_busyq, 1);
     s_busy = true; s_done = false;
     memset(&s_mail, 0, sizeof s_mail);
     s_mail.op = op; s_mail.dev = dev; s_mail.lba = lba; s_mail.count = count; s_mail.buf = phys;
+    if (key) { memcpy(s_mail.arg, key, 16); memcpy(s_mail.pad, iv, 16); }
     DCFlushRange(&s_mail, sizeof s_mail);
     u32 t = gettick();
     IPC(PPCMSG) = MEM_VIRTUAL_TO_PHYSICAL(&s_mail); IPC(PPCCTRL) = IY1 | X1;
@@ -48,9 +49,16 @@ int mail_call(Mail *out, u32 op, u32 dev, u32 lba, u32 count, u32 phys) {
     PPCIrqUnlockByMsr(st);
     return r;
 }
+int mail_call(Mail *out, u32 op, u32 dev, u32 lba, u32 count, u32 phys) { return post(out, op, dev, lba, count, phys, NULL, NULL); }
+int mail_aes(u32 phys, u32 len, const void *key, const void *iv) { return post(NULL, MB_AES, 0, 0, len / 16, phys, key, iv); }
+// For the way back to the menu (mailbox.h)
+extern u8 __CTOR_LIST__[], __sbss_start[]; static const u8 s_keep[40960] ATTRIBUTE_ALIGN(32) = { 0 };
+__attribute__((used)) const Again g_again = { AGAIN_MAGIC, (unsigned)__CTOR_LIST__, (unsigned)__sbss_start, (unsigned)s_keep, sizeof s_keep };
+void mail_quiet(void) { IRQ_Disable(); while (s_busy) KThrQueueBlock(&s_busyq, 1); }      // the last transfer is over, and from here on nobody else runs
 void mail_final(u32 op) {                               // does not come back
+    __asm__ volatile("" :: "r"(&g_again));                // so that the linker keeps it
     IRQ_Disable();
-    if (!PPCIsInExcpt()) while (s_busy) KThrQueueBlock(&s_busyq, 1);   // let a transfer finish
+    if (!g_dead && !PPCIsInExcpt()) while (s_busy) KThrQueueBlock(&s_busyq, 1);   // let a transfer finish
     memset(&s_mail, 0, sizeof s_mail); s_mail.op = op; DCFlushRange(&s_mail, sizeof s_mail);
     IPC(PPCMSG) = MEM_VIRTUAL_TO_PHYSICAL(&s_mail); IPC(PPCCTRL) = X1;
     for (;;);

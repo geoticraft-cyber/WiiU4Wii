@@ -164,6 +164,42 @@ void ahb_flush_to(enum AHBDEV type)
 }
 
 // flush device and also invalidate memory
+// WiiU4Wii: which request bit stands for the USB controllers is not documented. So: all that answer.
+static u16 s_all;
+void ahb_flush_all(void)
+{
+	u32 cookie = irq_kill();
+	int i;
+	if(!s_all) {
+		for(u16 b = 1; b < 0x10; b <<= 1) {
+			write16(MEM_FLUSHREQ, b);
+			for(i=0;i<2000 && !(read16(MEM_FLUSHACK) & b);i++);
+			if(i < 2000) s_all |= b;
+			write16(MEM_FLUSHREQ, 0);
+			for(i=0;i<2000 && read16(MEM_FLUSHACK) & b;i++);
+		}
+		s_all |= 0x8000;	// found out
+	}
+	u16 req = s_all & 0xf;
+	if(req) {
+		static u8 misses;
+		write16(MEM_FLUSHREQ, req);
+		for(i=0;i<2000 && (read16(MEM_FLUSHACK) & req) != req;i++);
+		write16(MEM_FLUSHREQ, 0);
+		if(i == 2000) {		// not all at once: one after the other, and no waiting for one that stays silent
+			for(u16 b = 1; b < 0x10; b <<= 1) if(req & b) {
+				write16(MEM_FLUSHREQ, b);
+				for(i=0;i<2000 && !(read16(MEM_FLUSHACK) & b);i++);
+				write16(MEM_FLUSHREQ, 0);
+				if(i == 2000 && misses > 8) s_all &= ~b;
+			}
+			if(misses < 255) misses++;
+		}
+	}
+	_ahb_flush_to(AHB_STARLET);
+	irq_restore(cookie);
+}
+u32 ahb_flush_bits(void) { return s_all; }
 void ahb_flush_from(enum AHBDEV dev)
 {
 	u32 cookie = irq_kill();
@@ -317,17 +353,17 @@ void mem_initialize(void)
 	u32 cr;
 	u32 cookie = irq_kill();
 
-	gecko_printf("MEM: cleaning up\n");
+	if (0) gecko_printf("MEM: cleaning up\n");
 
 	_ic_inval();
 	_dc_inval();
 	_tlb_inval();
 
-	gecko_printf("MEM: unprotecting memory\n");
+	if (0) gecko_printf("MEM: unprotecting memory\n");
 
 	mem_protect(0,NULL,NULL);
 
-	gecko_printf("MEM: mapping sections\n");
+	if (0) gecko_printf("MEM: mapping sections\n");
 
 	memset32(__page_table, 0, 16384);
 
@@ -346,18 +382,18 @@ void mem_initialize(void)
 	cr = get_cr();
 
 #ifndef NO_CACHES
-	gecko_printf("MEM: enabling caches\n");
+	if (0) gecko_printf("MEM: enabling caches\n");
 
 	cr |= CR_DCACHE | CR_ICACHE;
 	set_cr(cr);
 
-	gecko_printf("MEM: enabling MMU\n");
+	if (0) gecko_printf("MEM: enabling MMU\n");
 
 	cr |= CR_MMU;
 	set_cr(cr);
 #endif
 
-	gecko_printf("MEM: init done\n");
+	if (0) gecko_printf("MEM: init done\n");
 
 	irq_restore(cookie);
 }

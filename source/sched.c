@@ -37,14 +37,19 @@ typedef struct HThread {
     OSThread *g;
     s8 core, prio;
     bool used, host, reap, live;     // live: known to the kernel
-    u64 since;                  // waits for a mutex from then on, 0: does not
+    u64 since; u8 hungry;                  // waits for a mutex from then on, 0: does not
     OSThread dummy;             // backing OSThread for host-side threads
+    bool began; u32 lo, hi;                                    // the stack; kept here, as the page fault code must not look into the title's memory
     u8 *tls;                                       // its own variables, once it has asked for them
 } HThread;
 
 static HThread s_thr[MAXTHR];
 static int s_front = 1;
 #define SLICE 3                 // ms
+#ifndef MAINX
+#define MAINX 4                 // the core that makes the picture (1) gets this many slices at a time while a scene is on screen
+#endif
+static u32 s_readt;                             // the same by the clock: not every title calls GX2WaitForVsync
 static u32 s_readsum; static int s_crowded;      // is the title loading? see sched_vsync
 static HThread *s_last; static u64 s_last_end;   // runs after all others until then, see sched_vsync
 static u8 s_on[3][MAXTHR], s_non[3];   // slots of the guest threads of each core, so that the timer looks at few records
@@ -53,7 +58,7 @@ static KThrQueue s_reapq;
 static KTickTask s_tick;
 static OSThread s_main_g, s_def_g[3];
 enum { OS_ALARM_STATE_NONE, OS_ALARM_STATE_SET };
-static OSAlarm *s_alarms;       // singly linked through link.next
+static u64 s_alarm_next = ~0ull;  // when the first alarm is due
 static KThrQueue s_alarmq;
 
 #define LOCK()   PPCIrqState _st = PPCIrqLockByMsr()
@@ -116,12 +121,16 @@ static u32 s_prof[2000]; static int s_nprof;
 // A thread off the main core that has had something to do for most of a second with
 // hardly a pause: with no 3D on screen that is a loading screen which computes (Minecraft's worlds).
 bool g_latte_computes; static u16 s_run[MAXTHR];
+#ifdef PROF
+u16 g_thr_ms[2][MAXTHR + 1];
+#endif
 static void tick(KTickTask *t) {
 #ifdef CORES
     u64 t0 = PPCGetTickCount();
 #endif
 #ifdef PROF
     extern u32 g_latte_skip, g_prof_lv, g_prof_c[2][2]; u32 pc_ = *(vu32 *)0x800000D0; { bool idle = pc_ >> 28 == 8 && *(u32 *)pc_ == 0x48000000; g_prof_c[!!g_latte_skip][idle]++; }
+    extern u16 g_thr_ms[2][MAXTHR + 1]; { KThread *k_ = KThreadGetSelf(); int i_ = 0; while (i_ < MAXTHR && &s_thr[i_].kt != k_) i_++; g_thr_ms[!!g_latte_skip][i_]++; }
     if (g_prof_lv) s_prof[s_nprof++] = pc_ & ~3 | !!g_latte_skip;
     if (s_nprof == 2000) { s_nprof = 0; for (int i = 0; i < 2000; i += 8) SYS_Report("PROF %08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)s_prof[i], (unsigned)s_prof[i+1], (unsigned)s_prof[i+2], (unsigned)s_prof[i+3], (unsigned)s_prof[i+4], (unsigned)s_prof[i+5], (unsigned)s_prof[i+6], (unsigned)s_prof[i+7]); }
 #endif
@@ -140,9 +149,10 @@ static void tick(KTickTask *t) {
     for (int c = 0; c < 3; c++) now[c] = core_ready(c);
     bool comp = false; for (int c = 0; c < 3; c += 2) for (int i = 0; i < s_non[c]; i++) { int h = s_on[c][i]; if (s_thr[h].kt.state != KTHR_STATE_RUNNING) s_run[h] -= s_run[h] < 3 ? s_run[h] : 3; else if (s_run[h] < 1200) s_run[h]++; comp |= s_run[h] >= 900; }
     g_latte_computes = comp;
+    extern bool g_latte_solid; static u8 dec; if (!(++dec & 15)) s_readt -= s_readt >> 5; extern bool g_latte_computes; bool scene = g_latte_solid && g_latte_computes && s_readt < 1 << 20; int most = scene && s_front == 1 ? SLICE * MAINX : SLICE;
     for (int i = 1; i < 3 && next == s_front; i++) {
         int c = (s_front + i) % 3;
-        if (now[c] && (!now[s_front] || !was[c] || age >= SLICE)) next = c;
+        if (now[c] && (!now[s_front] || (!was[c] && !(scene && s_front == 1)) || age >= most)) next = c;
     }
     memcpy(was, now, sizeof was);
     g_core_slices[next]++;
@@ -155,7 +165,7 @@ static void tick(KTickTask *t) {
         }
     }
     if (s_last && PPCGetTickCount() >= s_last_end) { HThread *h = s_last; s_last = NULL; setprio(&h->kt, hostprio(h)); }
-    if (s_alarms && s_alarms->nextFire <= (OSTime)PPCGetTickCount()) KThrQueueUnblockAllByValue(&s_alarmq, 0);
+    if (s_alarm_next <= PPCGetTickCount()) KThrQueueUnblockAllByValue(&s_alarmq, 0);
 #ifdef CORES
     s_c.tick += PPCGetTickCount() - t0; s_c.ticks++;
 #endif
@@ -175,6 +185,7 @@ static void gqr_all(void) {
     gqr_set(NULL); UNLOCK();
 }
 
+u32 sched_stackleft(u32 sp) { HThread *h = self(); return is_ours(h) && sp > h->lo && sp <= h->hi ? sp - h->lo : ~0u; }
 static HThread *slot(void) {
     LOCK();
     HThread *h = NULL;
@@ -207,27 +218,29 @@ void *sched_host_thread(void (*fn)(void), int prio, const char *name) {
 // screen that only computes shows by g_latte_computes, see tick().
 size_t sched_fread(void *p, size_t n, FILE *f) {
     size_t r = fread(p, 1, n, f);
-    LOCK(); s_readsum += r; if (s_readsum > 1 << 20) s_readsum = 1 << 20; UNLOCK();
+    LOCK(); s_readt += r; s_readsum += r; if (s_readsum > 1 << 20) s_readsum = 1 << 20; UNLOCK();
     return r;
 }
+void sched_note_read(u32 r) { LOCK(); s_readt += r; s_readsum += r; if (s_readsum > 1 << 20) s_readsum = 1 << 20; UNLOCK(); }
 #ifdef PROF
-void sched_runs(void) { char b[200]; int k = 0; b[0] = 0; for (int i = 0; i < MAXTHR; i++) if (s_run[i]) k += snprintf(b + k, sizeof b - k, " %d:%u", i, s_run[i]); SYS_Report("RUNS%s%s\n", b, g_latte_computes ? " computes" : ""); }
+void sched_runs(void) { { char b[300]; int k = 0; for (int f = 0; f < 2; f++) { k += snprintf(b + k, sizeof b - k, f ? " | steps" : "pic"); if (!f) { extern bool g_latte_solid; k += snprintf(b + k, sizeof b - k, " [solid %d read %u KB]", g_latte_solid, (unsigned)s_readt >> 10); } for (int i = 0; i <= MAXTHR && k < 280; i++) if (g_thr_ms[f][i]) k += snprintf(b + k, sizeof b - k, " %d/%d:%u", i, i < MAXTHR ? s_thr[i].core : 9, g_thr_ms[f][i]); } SYS_Report("TIMES %s\n", b); memset(g_thr_ms, 0, sizeof g_thr_ms); }
+    char b[200]; int k = 0; b[0] = 0; for (int i = 0; i < MAXTHR; i++) if (s_run[i]) k += snprintf(b + k, sizeof b - k, " %d:%u", i, s_run[i]); SYS_Report("RUNS%s%s\n", b, g_latte_computes ? " computes" : ""); }
 void sched_dump(void) {                                           // where is each of the title's threads?
     for (int i = 0; i < MAXTHR; i++) if (s_thr[i].used && !s_thr[i].host) {
         KThread *k = &s_thr[i].kt; u32 sp = k->ctx.gpr[1], bt[10] = { 0 };
-        for (int j = 0; j < 10 && ((sp >= 0x80000000 && sp < 0x81800000) || (sp >= 0x40000000 && sp < 0x80000000)) && !(sp & 3); j++) { sp = *(u32 *)sp; if (sp < 0x40000000 || sp >= 0x81800000) break; bt[j] = ((u32 *)sp)[1]; }
-        SYS_Report("THR %d core %d prio %d state %d on %08x | %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", i, s_thr[i].core, s_thr[i].prio, k->state, (unsigned)k->wait.queue, (unsigned)bt[0], (unsigned)bt[1], (unsigned)bt[2], (unsigned)bt[3], (unsigned)bt[4], (unsigned)bt[5], (unsigned)bt[6], (unsigned)bt[7], (unsigned)bt[8], (unsigned)bt[9]);
+        for (int j = 0; j < 10 && ((sp >= 0x80000000 && sp < 0x81800000) || (sp >= 0x40000000 && sp < 0x80000000)) && !(sp & 3); j++) { u32 *q_ = sp >= 0x80000000 ? (u32 *)sp : vm_peek(sp); if (!q_) break; sp = *q_; if (sp < 0x40000000 || sp >= 0x81800000 || sp & 3) break; q_ = sp >= 0x80000000 ? (u32 *)sp : vm_peek(sp); if (!q_) break; bt[j] = q_[1]; }
+        SYS_Report("THR %d core %d kprio %d state %d pc %08x lr %08x on %08x | %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n", i, s_thr[i].core, (int)k->prio, k->state, (unsigned)k->ctx.pc, (unsigned)k->ctx.lr, (unsigned)k->wait.queue, (unsigned)bt[0], (unsigned)bt[1], (unsigned)bt[2], (unsigned)bt[3], (unsigned)bt[4], (unsigned)bt[5], (unsigned)bt[6], (unsigned)bt[7], (unsigned)bt[8], (unsigned)bt[9]);
     }
 }
 #endif
-extern u32 g_latte_skip; bool latte_begin(void); bool g_latte_due, g_latte_solid, g_latte_deep; u8 g_latte_new;         // new: frames since a picture was drawn, during which the others have work left over
+extern u32 g_latte_skip; bool latte_begin(void); bool g_latte_due, g_latte_solid, g_latte_deep, g_latte_late; u8 g_latte_new;         // new: frames since a picture was drawn, during which the others have work left over
 void sched_vsync(void) {
     static u64 due; const u32 frame = PPCUsToTicks(16683), most = PPCMsToTicks(500);
     u64 now = PPCGetTickCount(); HThread *me = self();
     { LOCK(); s_readsum -= s_readsum >> 5; UNLOCK(); }
     bool loads = ((s_readsum > 256 << 10 || s_crowded) && !g_latte_solid) || (g_latte_computes && !g_latte_deep); if (s_crowded) s_crowded--; if (g_latte_new) g_latte_new--;
     if (g_opt.catchup && due && !loads && is_ours(me)) {
-        due += frame; if (now > due + most) due = now - most;
+        due += frame; g_latte_late = now > due + frame / 2; if (now > due + most) due = now - most;
         if (now >= due && !s_last) {
             STAT(skipped); LOCK(); s_last = me; s_last_end = now + frame;
             KThreadSetPrio(&me->kt, KTHR_MIN_PRIO);          // comes back when nobody else can run, or by tick()
@@ -243,48 +256,46 @@ void sched_vsync(void) {
 }
 
 // ---- alarms ------------------------------------------------------------
-static void alarm_unlink(OSAlarm *a) {
-    OSAlarm **p = &s_alarms;
-    while (*p && *p != a) p = &(*p)->link.next;
-    if (*p) *p = a->link.next;
-    a->state = OS_ALARM_STATE_NONE;
-}
-static void alarm_link(OSAlarm *a) {
-    OSAlarm **p = &s_alarms;
-    while (*p && (*p)->nextFire <= a->nextFire) p = &(*p)->link.next;
-    a->link.next = *p; *p = a;
-    a->state = OS_ALARM_STATE_SET;
-}
+// All that matters about an alarm is kept here: the title's own record of it may be swapped out just when the timer looks.
+typedef struct { OSAlarm *a; OSTime next, period; OSAlarmCallback cb; } Alarm;
+static Alarm s_al[128]; static int s_nal;
+static void alarm_first(void) { u64 m = ~0ull; for (int i = 0; i < s_nal; i++) if ((u64)s_al[i].next < m) m = s_al[i].next; s_alarm_next = m; }     // IRQs off
+static bool alarm_drop(OSAlarm *a) { for (int i = 0; i < s_nal; i++) if (s_al[i].a == a) { s_al[i] = s_al[--s_nal]; alarm_first(); return true; } return false; }
+#ifdef THREADS
+static void dumper(void) { extern void vm_fst_say(void); vm_fst_say(); for (;;) { KThreadSleepMs(6000); vm_fst_say(); sched_dump(); { extern void ax_say(void); ax_say(); } { char b[260]; int n = 0; b[0] = 0; for (int i = 0; i < MAXTHR; i++) if (s_thr[i].used && !s_thr[i].host && s_thr[i].g) { u32 *lo = (u32 *)s_thr[i].lo, *hi = (u32 *)s_thr[i].hi, *p = lo; while (p < hi && !*p) p++; n += snprintf(b + n, sizeof b - n, " %d:%u/%u", i, (unsigned)((u32)hi - (u32)p), (unsigned)((u32)hi - (u32)lo)); } SYS_Report("STACKS used%s\n", b); } SYS_Report("THRV faults %u soft %u zero %u pool %u disk %u evict %u code %u; front %d\n", (unsigned)g_vm.faults, (unsigned)g_vm.soft, (unsigned)g_vm.zero, (unsigned)g_vm.pool_in, (unsigned)g_vm.disk_in, (unsigned)g_vm.evict, (unsigned)g_vm.code, s_front); { extern KThread *s_firstThread; for (KThread *k = s_firstThread; k; k = k->next) if (k->state == KTHR_STATE_WAITING_MUTEX) { KThread *o = *(KThread **)k->wait.token; if (!o) { SYS_Report("LOCK %08x: %p waits, no owner\n", (unsigned)k->wait.token, k); continue; }
+        u32 sp = o->ctx.gpr[1], bt[12] = { 0 }; for (int j = 0; j < 12 && ((sp >= 0x80000000 && sp < 0x81800000) || (sp >= 0x40000000 && sp < 0x80000000) || (sp >= 0x90000000 && sp < 0x94000000)) && !(sp & 3); j++) { u32 *q_ = sp >= 0x80000000 ? (u32 *)sp : vm_peek(sp); if (!q_) break; sp = *q_; if (sp < 0x40000000 || sp & 3) break; q_ = sp >= 0x80000000 ? (u32 *)sp : vm_peek(sp); if (!q_) break; bt[j] = q_[1]; }
+        SYS_Report("LOCK %08x: %p waits, owner %p (slot %d) state %d prio %d pc %08x on %08x/%08x sp %08x | %08x %08x %08x %08x %08x %08x %08x %08x\n", (unsigned)k->wait.token, k, o, (int)((HThread *)o - s_thr), o->state, (int)o->prio, (unsigned)o->ctx.pc, (unsigned)o->wait.queue, (unsigned)o->wait.token, (unsigned)o->ctx.gpr[1], (unsigned)bt[0], (unsigned)bt[1], (unsigned)bt[2], (unsigned)bt[3], (unsigned)bt[4], (unsigned)bt[5], (unsigned)bt[6], (unsigned)bt[7]); } }
+    for (int i = 0; i < MAXTHR; i++) if (s_thr[i].used && s_thr[i].host) { KThread *k = &s_thr[i].kt; SYS_Report("HOST %d state %d prio %d pc %08x lr %08x msr %08x\n", i, k->state, (int)k->prio, (unsigned)k->ctx.pc, (unsigned)k->ctx.lr, (unsigned)k->ctx.msr); } } }
+#endif
 static void alarm_main(void) {
     for (;;) {
         LOCK();
-        OSAlarm *a = s_alarms;
-        if (!a || a->nextFire > (OSTime)PPCGetTickCount()) {
+        int k = -1; for (int i = 0; i < s_nal; i++) if (k < 0 || s_al[i].next < s_al[k].next) k = i;
+        if (k < 0 || s_al[k].next > (OSTime)PPCGetTickCount()) {
             KThrQueueBlock(&s_alarmq, 0);
             UNLOCK();
             continue;
         }
-        alarm_unlink(a);
-        if (a->period) { a->nextFire += a->period; alarm_link(a); }
-        OSAlarmCallback cb = a->callback;
+        Alarm f = s_al[k]; if (f.period) s_al[k].next += f.period; else s_al[k] = s_al[--s_nal];
+        alarm_first();
         UNLOCK();
-        if (cb) cb(a, &self()->g->context);
+        if (f.period) f.a->nextFire = f.next + f.period; else f.a->state = OS_ALARM_STATE_NONE;
+        if (f.cb) f.cb(f.a, &self()->g->context);
     }
 }
 static void OSCreateAlarmEx_(OSAlarm *a, const char *name) { memset(a, 0, sizeof *a); a->tag = OS_ALARM_TAG; a->name = name; }
 static void OSCreateAlarm_(OSAlarm *a) { OSCreateAlarmEx_(a, NULL); }
 static BOOL set_alarm(OSAlarm *a, OSTime when, OSTime period, OSAlarmCallback cb) {
+    a->callback = cb; a->period = period; a->nextFire = when; a->state = OS_ALARM_STATE_SET;
     LOCK();
-    alarm_unlink(a);
-    a->callback = cb; a->period = period; a->nextFire = when;
-    alarm_link(a);
+    alarm_drop(a); bool ok = s_nal < 128; if (ok) { s_al[s_nal++] = (Alarm){ a, when, period, cb }; alarm_first(); }
     UNLOCK();
-    return TRUE;
+    if (!ok) LOG("too many alarms"); return ok;
 }
 static BOOL OSSetAlarm_(OSAlarm *a, OSTime t, OSAlarmCallback cb) { return set_alarm(a, PPCGetTickCount() + t, 0, cb); }
 static BOOL OSSetPeriodicAlarm_(OSAlarm *a, OSTime start, OSTime per, OSAlarmCallback cb) { return set_alarm(a, start, per, cb); }
 static BOOL OSCancelAlarm_(OSAlarm *a) {
-    LOCK(); BOOL was = a->state == OS_ALARM_STATE_SET; alarm_unlink(a); UNLOCK(); return was;
+    LOCK(); BOOL was = alarm_drop(a); UNLOCK(); a->state = OS_ALARM_STATE_NONE; return was;
 }
 static void  OSSetAlarmUserData_(OSAlarm *a, void *d) { a->userData = d; }
 static void *OSGetAlarmUserData_(OSAlarm *a) { return a->userData; }
@@ -315,7 +326,7 @@ static void thread_exit(int rc) {
 }
 static sptr thread_main(void *arg) {
     gqr_set(NULL);
-    HThread *h = arg; OSThread *g = h->g;
+    HThread *h = arg; OSThread *g = h->g; h->began = true;
     g->state = OS_THREAD_STATE_RUNNING;
     thread_exit(g->entryPoint((int)g->context.gpr[3], (void *)g->context.gpr[4]));
     return 0;
@@ -333,8 +344,23 @@ static void *__tls_get_addr_(const u32 *ix) {
 static void ghs_mtx_lock(OSMutex **m), ghs_mtx_unlock(OSMutex **m);
 static void ghs_mtx_init(OSMutex **m) { *m = title_alloc(sizeof(OSMutex), 8); if (*m) { memset(*m, 0, sizeof **m); (*m)->tag = OS_MUTEX_TAG; } }
 static void ghs_mtx_dst(OSMutex **m) { if (*m) title_free(*m); *m = NULL; }
+// A title starts a worker again, with the same OSThread and the same stack, as soon as the worker says it is done. On the
+// Wii U that one has long left by then; here it may still wait for its turn. Two threads on one stack end badly: wait.
+static bool gone(OSThread *t, u32 lo, u32 hi) {
+    HThread *me = self();
+    for (int ms = 0; ms < 200; ms++) {
+        bool there = false; LOCK();
+        for (int i = 0; i < MAXTHR; i++) { HThread *h = &s_thr[i]; if (!h->used || h->host || !h->live || h == me || !(h->g == t || (h->lo < hi && lo < h->hi))) continue;
+            if (h->kt.state == KTHR_STATE_FINISHED && !h->reap) { h->used = false; core_lists(); } else there = true; }        // finished, and nobody will ask for it any more
+        UNLOCK();
+        if (!there) { if (ms) LOG("waited %d ms for the thread that had this stack before", ms); return true; }
+        KThreadSleepMs(1);
+    }
+    LOG("not started: a thread that runs still uses the stack at %08x", (unsigned)lo); return false;
+}
 static BOOL OSCreateThread_(OSThread *t, OSThreadEntryPointFn entry, int32_t argc, void *argv, void *stack,
                             uint32_t size, int32_t prio, OSThreadAttributes attr) {
+    if (!gone(t, (u32)stack - size, (u32)stack)) return FALSE;
     HThread *h = slot();
     vm_pin((u8 *)stack - size, size);              // exceptions run on the thread's stack
     if (!h) { LOG("out of thread slots"); return FALSE; }
@@ -356,9 +382,9 @@ static BOOL OSCreateThread_(OSThread *t, OSThreadEntryPointFn entry, int32_t arg
     t->stackStart = stack; t->stackEnd = (u8 *)stack - size;
     t->entryPoint = entry; t->context.gpr[3] = argc; t->context.gpr[4] = (u32)argv;
     t->reserved[0] = (u32)h; t->id = h - s_thr;
-    h->g = t; h->core = best; h->prio = prio & 31;
+    h->hi = (u32)stack; h->lo = h->hi - size; h->g = t; h->core = best; h->prio = prio & 31;
     { LOCK(); KThreadPrepare(&h->kt, thread_main, h, stack, hostprio(h)); gqr_set(&h->kt); h->live = true; core_lists(); UNLOCK(); }
-    LOG("thread %d on virtual core %d, prio %d, stack %uK", t->id, best, (int)prio, (unsigned)size >> 10);
+    LOG("thread %d on virtual core %d, prio %d, stack %uK at %p, entry %p", t->id, best, (int)prio, (unsigned)size >> 10, (u8 *)stack - size, entry);
     return TRUE;
 }
 static int32_t OSResumeThread_(OSThread *t) {
@@ -367,6 +393,9 @@ static int32_t OSResumeThread_(OSThread *t) {
     if (old > 0) t->suspendCounter--;
     UNLOCK();
     if (old > 0 && h) KThreadResume(&h->kt);
+    // A new thread for another core begins at once on the Wii U, and titles count on it: Terraria's menu starts the
+    // thread that loads the world a second time if that one has not changed the menu by the next frame. Let it have its turn.
+    HThread *me = self(); if (old == 1 && h && !h->began && is_ours(me) && !me->host && me->core != h->core) { for (int i = 0; i < 30 && h->used && h->g == t && !h->began; i++) KThreadSleepMs(1); KThreadSleepMs(4); }
     return old;
 }
 static uint32_t OSSuspendThread_(OSThread *t) {
@@ -441,9 +470,18 @@ typedef struct { KThrQueue *q; OSThread **owner; int32_t *count; } Mx;
 static Mx mx(OSMutex *m) { return (Mx){ KQ(m->queue), &m->owner, &m->count }; }
 static Mx fmx(OSFastMutex *m) { u32 *w = (u32 *)m; return (Mx){ KQ(m->queue), (OSThread **)&w[5], (int32_t *)&w[6] }; }
 
+static u64 s_fed, s_nap;                       // when a starved thread was last handed a lock, when another last made room for it
 static void mx_lock(Mx m, int32_t n) {          // IRQs off
     OSThread *me = OSGetCurrentThread_(); HThread *h = self();
-    if (*m.owner && *m.owner != me) { if (is_ours(h)) h->since = PPCGetTickCount(); do KThrQueueBlock(m.q, 1); while (*m.owner && *m.owner != me); if (is_ours(h)) h->since = 0; }
+    if (*m.owner && *m.owner != me) {
+        if (is_ours(h)) h->since = PPCGetTickCount();
+        do {
+            KThrQueueBlock(m.q, 1);
+            // The one that starved has just had the lock, and wants it again and again: leave it some time.
+            if (is_ours(h) && !h->hungry && !g_latte_solid && PPCGetTickCount() - s_fed < PPCMsToTicks(20) && PPCGetTickCount() - s_nap > PPCMsToTicks(16)) { s_nap = PPCGetTickCount(); h->since = 0; KThreadSleepMs(3); h->since = PPCGetTickCount(); }
+        } while (*m.owner && *m.owner != me);
+        if (is_ours(h)) h->since = 0;
+    } else if (is_ours(h) && h->hungry) h->hungry--;
     *m.owner = me; *m.count += n;
 }
 static bool mx_try(Mx m) {
@@ -457,7 +495,9 @@ static void mx_unlock(Mx m, bool all) {
     if (*m.count) return;
     // Who has waited for long gets it right here. A main thread that lets go of its lock only to take it again,
     // and sleeps while it holds it, would otherwise keep all others out for good.
-    HThread *w = (HThread *)m.q->next; *m.owner = is_ours(w) && w->g && w->since && PPCGetTickCount() - w->since > PPCMsToTicks(50) ? w->g : NULL;
+    // Once that has happened to a thread, it does not wait that long again, unless a game is on: there the picture comes first.
+    HThread *w = (HThread *)m.q->next; *m.owner = NULL;
+    if (is_ours(w) && w->g && w->since && ((w->hungry && !g_latte_solid) || PPCGetTickCount() - w->since > PPCMsToTicks(50))) { *m.owner = w->g; w->hungry = 200; s_fed = PPCGetTickCount(); }
     KThrQueueUnblockOneByValue(m.q, 1);
 }
 static void OSInitMutexEx_(OSMutex *m, const char *n) { memset(m, 0, sizeof *m); m->tag = OS_MUTEX_TAG; m->name = n; }
@@ -563,6 +603,9 @@ void sched_init(void) {
     done = true;
     sched_host_thread(alarm_main, 0x18, "alarm");
     sched_host_thread(reaper, 0x19, "reaper");
+#ifdef THREADS
+    sched_host_thread(dumper, 0x19, "dump");
+#endif
 }
 static HThread *s_main_h;
 void title_exit(int rc) {
@@ -615,7 +658,7 @@ const HleSym sym_os[] = {
     U(OSInitCond), U(OSInitCondEx), U(OSWaitCond), U(OSSignalCond), U(OSFastCond_Init), U(OSFastCond_Wait), U(OSFastCond_Signal),
     U(OSInitSemaphore), U(OSInitSemaphoreEx), U(OSWaitSemaphore), U(OSTryWaitSemaphore), U(OSSignalSemaphore),
     U(OSWaitEventWithTimeout), U(OSInitMessageQueue), U(OSSendMessage), U(OSReceiveMessage), U(OSInitRendezvous), U(OSWaitRendezvous), U(OSDisableInterrupts), U(OSRestoreInterrupts),
-    U(OSInitEvent), U(OSInitEventEx), U(OSSignalEvent), U(OSResetEvent), U(OSWaitEvent), U(OSInitSpinLock),
+    U(OSInitEvent), U(OSInitEventEx), U(OSSignalEvent), { "OSSignalEventAll", (void *)OSSignalEvent_ }, U(OSResetEvent), U(OSWaitEvent), U(OSInitSpinLock),
     { "OSAcquireSpinLock", (void *)spin_acquire }, { "OSReleaseSpinLock", (void *)spin_release },
     { "OSUninterruptibleSpinLock_Acquire", (void *)spin_acquire }, { "OSUninterruptibleSpinLock_Release", (void *)spin_release },
     { NULL, NULL }

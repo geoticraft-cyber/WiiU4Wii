@@ -28,11 +28,13 @@ static void more_memory(void) {                        // spare MEM1 is heap, or
     if (n) { g_spare = (Region){ (void *)VM_BASE, n }; g_spare_paged = true; }
 #endif
 }
+bool g_leaving; void fs_leave(void);
 void app_leave(void) {
-    AUDIO_StopDMA();
+    AUDIO_StopDMA(); fs_leave(); g_leaving = true;
 #ifdef ARMBOOT                                         // libogc's exit() looks for a loader stub that is not there
     fflush(NULL); fatUnmount("sd:"); fatUnmount("usb:");
     VIDEO_SetBlack(true); VIDEO_Flush(); VIDEO_WaitVSync();
+    extern void mail_quiet(void); mail_quiet();            // first: a thread that still draws would leave the GPU with half a command
     GX_AbortFrame();
     WII_ReturnToMenu();
 #endif
@@ -41,7 +43,9 @@ void app_leave(void) {
 extern Region g_image, g_text;
 static u32 take(u32 *lo, u32 hi, Region *r, u32 size) { *lo = (*lo + 0xfff) & ~0xfff; if (*lo + size > hi) return 0; r->base = (void *)*lo; r->size = size; *lo += size; return 1; }
 
-#define GPU_MEM (13 << 19)                           // textures and kept geometry for the GPU, when it draws a retail title
+#ifndef GPU_MEM
+#define GPU_MEM (5 << 20)                            // textures and kept geometry for the GPU, when it draws a retail title. Measured: 6.5 MB is no faster, with 4 the world map of Mario no longer fits
+#endif
 int main(int argc, char **argv) {
     // Claim guest memory before the C library's heap grows into it. MEM1 keeps
     // the executable image, "MEM1" and the texture cache; all of MEM2 becomes
@@ -56,11 +60,14 @@ int main(int argc, char **argv) {
 #ifdef ARMBOOT
     Mail info; int fw = mail_call(&info, MB_INFO, 0, 0, 0, 0);
     LOG("Starlet firmware %d, SD %u MB, USB %u MB, MEM2 free up to %08x", fw, info.arg[0] >> 11, info.arg[1] >> 11, info.arg[2]);
+    fat_with_exfat();
     if (info.arg[0] && fatMount("sd", &g_disk_sd, 0, FAT_CACHE)) sd = true;
     if (info.arg[1] && fatMount("usb", &g_disk_usb, 0, FAT_CACHE)) usb = true;
 #else
-    if (fatInitDefault()) { struct stat st; sd = !stat("sd:/", &st); usb = !stat("usb:/", &st); }
+    fat_with_exfat(); if (fatInitDefault()) { struct stat st; sd = !stat("sd:/", &st); usb = !stat("usb:/", &st); }
 #endif
+    g_disc_mem = (u8 *)((lo2 + 31) & ~31); g_disc_size = 8 << 20; if (hi2 - lo2 < 48 << 20) g_disc_size = 0;       // for games in one file (disc.c); most of it is given back
+    if (!sd && usb) fs_saves_on_usb();
     opt_load(sd ? "sd:" : "usb:"); menu_init(sd, usb);
     if (!(argc > 1 && title_open(&g_title, argv[1]))) {
         char path[256];
@@ -70,14 +77,18 @@ int main(int argc, char **argv) {
 #endif
             return 0;
         }
-        if (!title_open(&g_title, path)) return 1;
+        if (!title_open(&g_title, path)) { static char w[260]; snprintf(w, sizeof w, "%.70s%s%.70s%s%.70s", g_disc_why, *g_disc_has ? "\n\nIn it: " : "", g_disc_has, strlen(g_disc_has) > 70 ? "\n" : "", strlen(g_disc_has) > 70 ? g_disc_has + 70 : ""); menu_say(strrchr(path, '/') + 1, w); KThreadSleepMs(*g_disc_has ? 20000 : 6000); return 1; }
     }
-    g_show_drc = g_opt.drc;
+    if (g_title.disc) { lo2 = ((u32)g_disc_mem + disc_used() + 0xfff) & ~0xfff; LOG("%d files in one, %u KB for reading them", g_title.nent, (unsigned)disc_used() >> 10); }
+    g_show_drc = g_opt.drc; g_title.camera = camera_title(g_title.title);
     menu_say(g_title.title, "Loading ...");
 
 #ifdef ARMBOOT
-    #define LOW (728u << 10)                              // of the 3 MB, never needed once a title runs: the swap's tables
-    if (g_title.retail && USE_GX && (u32)SYS_GetArena1Lo() + LOW + 0x30000 < lo) { SYS_SetArena1Hi((void *)(lo - LOW)); g_vm_low = (u8 *)lo - LOW; g_vm_lowsize = LOW; }
+    #define LOW (920u << 10)                              // of the 3 MB, never needed once a title runs: the swap's tables
+    if (g_title.retail && USE_GX) {
+        u32 top = (u32)SYS_GetArena1Hi(), more = video_shrink(); menu_say(g_title.title, "Loading ...");
+        if ((u32)SYS_GetArena1Lo() + LOW + 0x30000 < top) { SYS_SetArena1Hi((void *)(top - LOW)); g_vm_low = (u8 *)top - LOW; g_vm_lowsize = LOW + more; }
+    }
     LOG("host memory: %u KB left", (unsigned)((u32)SYS_GetArena1Hi() - (u32)SYS_GetArena1Lo()) >> 10);
 #endif
     u32 text = 0, img = rpx_image_size(&g_title, &text); Module m; bool big = g_title.retail;     // big: MEM1 and the foreground bucket go to paged memory
@@ -97,7 +108,7 @@ int main(int argc, char **argv) {
     LOG("image %uK in RAM, MEM1 heap %uK, texture cache %uK, MEM2 heap %uK, %s %uK", (unsigned)g_image.size >> 10, (unsigned)g_mem1.size >> 10, (unsigned)g_tex.size >> 10, (unsigned)g_mem2.size >> 10, g_spare_paged ? "swap window" : "spare MEM1", (unsigned)g_spare.size >> 10);
     if (big && !g_mem1.size) { LOG("retail titles need a swap file"); ok = false; }
     ok = ok && rpx_load(&g_title, &m);
-    if (!ok) { menu_say(g_title.title, big && !g_mem1.size ? "\3ERROR:\7 this title needs a swap file. Make one in the title list (Y)." : "\3ERROR:\7 this title could not be loaded (damaged, or too large for a Wii)."); KThreadSleepMs(5000); return 1; }
+    if (!ok) { menu_say(g_title.title, big && !g_mem1.size ? "\3ERROR:\7 this title needs a swap file. Make one in the title list (1)." : "\3ERROR:\7 this title could not be loaded (damaged, or too large for a Wii)."); KThreadSleepMs(5000); return 1; }
     g_in_menu = false; heaps_init(); sched_init();
     return sched_run_main(&m);
 }

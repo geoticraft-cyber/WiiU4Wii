@@ -3,6 +3,7 @@
 #include "opt.h"
 #include <coreinit/memheap.h>
 #include <coreinit/memexpheap.h>
+#include <coreinit/memblockheap.h>
 #include <coreinit/memfrmheap.h>
 #include <ogc/cache.h>
 
@@ -81,6 +82,9 @@ void xheap_free(void *heap, void *p) {
     if (!h || h->tag != XTAG || !p) return;
     lock(h);
     Blk *b = (Blk *)p - 1;
+#ifdef VMTRACE
+    if (b->used == 1) { void vm_freed(void *, u32); vm_freed(p, b->size); }
+#endif
     if (b->used == 1) { b->used = 0; join(b); if (b->prev) join(b->prev); }
     else LOG("bad free %p", p);
     unlock(h);
@@ -170,6 +174,81 @@ static u32   MEMGetAllocatableSizeForExpHeapEx_(void *h, int a) {
 static u32   MEMGetSizeForMBlockExpHeap_(void *p) { return ((Blk *)p - 1)->size; }
 static u32   MEMGetTotalFreeSizeForExpHeap_(XHeap *h) { u32 n = 0; for (Blk *b = h->first; b; b = b->next) if (!b->used) n += b->size; return n; }
 static void *MEMGetBaseHeapHandle_(u32 arena) { return arena == 0 ? g_guest_heaps[0] : arena == 1 ? g_guest_heaps[2] : arena == 8 ? g_guest_heaps[1] : NULL; }
+static void MEMVisitAllocatedForExpHeap_(XHeap *h, void (*f)(void *, void *, void *), void *u) { if (h && h->tag == XTAG && f) for (Blk *b = h->first, *n; b; b = n) { n = b->next; if (b->used) f(b + 1, h, u); } }
+
+// ---- block heap: all its bookkeeping is in arrays the title hands over -----
+// The list holds every block by address; records not in use hang on firstFreeBlock.
+typedef MEMBlockHeapBlock BB;
+#define BHT 0x424C4B48
+static bool bh_ok(MEMBlockHeap *h) { return h && *(u32 *)h == BHT; }
+static int MEMAddBlockHeapTracking_(MEMBlockHeap *h, MEMBlockHeapTracking *t, u32 size) {
+    if (!bh_ok(h) || !t || size < sizeof *t + sizeof(BB)) return -4;
+    BB *b = (BB *)(t + 1); u32 n = (size - sizeof *t) / sizeof *b;
+    memset(t, 0, sizeof *t); t->blocks = b; t->blockCount = n;
+    PPCIrqState s = PPCIrqLockByMsr();
+    for (u32 i = 0; i < n; i++) { memset(&b[i], 0, sizeof *b); b[i].next = h->firstFreeBlock; h->firstFreeBlock = &b[i]; }
+    h->numFreeBlocks += n; PPCIrqUnlockByMsr(s);
+    return 0;
+}
+static void *MEMInitBlockHeap_(MEMBlockHeap *h, void *start, void *end, MEMBlockHeapTracking *t, u32 size, u32 flags) {
+    if (!h || !start || !end || start >= end) return NULL;
+    memset(h, 0, sizeof *h); *(u32 *)h = BHT;
+    h->defaultBlock = (BB){ .start = start, .end = end, .isFree = TRUE };
+    h->firstBlock = h->lastBlock = &h->defaultBlock;
+    if (t) MEMAddBlockHeapTracking_(h, t, size);
+    return h;
+}
+static void *MEMDestroyBlockHeap_(MEMBlockHeap *h) { if (bh_ok(h)) *(u32 *)h = 0; return h; }
+static BB *bh_rec(MEMBlockHeap *h) { BB *b = h->firstFreeBlock; h->firstFreeBlock = b->next; h->numFreeBlocks--; return b; }
+static void bh_after(MEMBlockHeap *h, BB *b, BB *n) { n->prev = b; n->next = b->next; if (b->next) b->next->prev = n; else h->lastBlock = n; b->next = n; }
+static void *bh_take(MEMBlockHeap *h, BB *b, u32 p, u32 size) {     // [p, p + size) out of the free block b
+    u32 lo = (u32)b->start, hi = (u32)b->end;
+    if ((p != lo) + (p + size != hi) > h->numFreeBlocks) return NULL;
+    if (p != lo) { BB *n = bh_rec(h); *n = (BB){ .start = (void *)p, .end = (void *)hi, .isFree = TRUE }; bh_after(h, b, n); b->end = (void *)p; b = n; }
+    if (p + size != hi) { BB *n = bh_rec(h); *n = (BB){ .start = (void *)(p + size), .end = (void *)hi, .isFree = TRUE }; bh_after(h, b, n); b->end = (void *)(p + size); }
+    b->isFree = FALSE; return (void *)p;
+}
+static void *MEMAllocFromBlockHeapEx_(MEMBlockHeap *h, u32 size, int align) {
+    if (!bh_ok(h) || !size) return NULL;
+    u32 a = align < 0 ? -align : align; if (a < 4) a = 4;
+    size = UP(size, 4); void *r = NULL;
+    PPCIrqState s = PPCIrqLockByMsr();
+    for (BB *b = align < 0 ? h->lastBlock : h->firstBlock; b && !r; b = align < 0 ? b->prev : b->next) {
+        u32 lo = (u32)b->start, hi = (u32)b->end;
+        if (!b->isFree || hi - lo < size) continue;
+        u32 p = align < 0 ? (hi - size) & ~(a - 1) : UP(lo, a);
+        if (p >= lo && p <= hi - size) r = bh_take(h, b, p, size);
+    }
+    PPCIrqUnlockByMsr(s); return r;
+}
+static void *MEMAllocFromBlockHeapAt_(MEMBlockHeap *h, void *at, u32 size) {
+    if (!bh_ok(h) || !size) return NULL;
+    void *r = NULL; PPCIrqState s = PPCIrqLockByMsr();
+    for (BB *b = h->firstBlock; b; b = b->next) if (at >= b->start && at < b->end) { if (b->isFree && (u32)b->end - (u32)at >= size) r = bh_take(h, b, (u32)at, size); break; }
+    PPCIrqUnlockByMsr(s); return r;
+}
+static void bh_join(MEMBlockHeap *h, BB *b) {                  // b swallows the one after it
+    BB *n = b ? b->next : NULL; if (!n || !b->isFree || !n->isFree) return;
+    if (n == &h->defaultBlock) { BB *p = b->prev; n->start = b->start; n->prev = p; if (p) p->next = n; else h->firstBlock = n; n = b; }   // the built-in record is never handed back
+    else { b->end = n->end; b->next = n->next; if (n->next) n->next->prev = b; else h->lastBlock = b; }
+    memset(n, 0, sizeof *n); n->next = h->firstFreeBlock; h->firstFreeBlock = n; h->numFreeBlocks++;
+}
+static void MEMFreeToBlockHeap_(MEMBlockHeap *h, void *p) {
+    if (!bh_ok(h) || !p) return;
+    PPCIrqState s = PPCIrqLockByMsr(); BB *b = h->firstBlock;
+    while (b && (b->start != p || b->isFree)) b = b->next;
+    if (b) { BB *q = b->prev; b->isFree = TRUE; bh_join(h, b); bh_join(h, q); }
+    PPCIrqUnlockByMsr(s); if (!b) LOG("bad free %p (block heap)", p);
+}
+static u32 MEMGetAllocatableSizeForBlockHeapEx_(MEMBlockHeap *h, int align) {
+    u32 best = 0, a = align < 0 ? -align : align; if (a < 4) a = 4;
+    if (!bh_ok(h)) return 0;
+    PPCIrqState s = PPCIrqLockByMsr();
+    for (BB *b = h->firstBlock; b; b = b->next) if (b->isFree) { u32 p = UP(b->start, a); if (p < (u32)b->end && (u32)b->end - p > best) best = (u32)b->end - p; }
+    PPCIrqUnlockByMsr(s); return best;
+}
+static u32 MEMGetTotalFreeSizeForBlockHeap_(MEMBlockHeap *h) { u32 n = 0; if (!bh_ok(h)) return 0; PPCIrqState s = PPCIrqLockByMsr(); for (BB *b = h->firstBlock; b; b = b->next) if (b->isFree) n += (u32)b->end - (u32)b->start; PPCIrqUnlockByMsr(s); return n; }
+static u32 MEMGetTrackingLeftInBlockHeap_(MEMBlockHeap *h) { return bh_ok(h) ? h->numFreeBlocks : 0; }
 static void *(*hle_MEMAllocFromDefaultHeap)(u32) = def_alloc;
 static void *(*hle_MEMAllocFromDefaultHeapEx)(u32, s32) = def_alloc_ex;
 static void  (*hle_MEMFreeToDefaultHeap)(void *) = def_free;
@@ -189,5 +268,7 @@ const HleSym sym_mem[] = {
     U(MEMCreateExpHeapEx), U(MEMDestroyExpHeap), U(MEMAllocFromExpHeapEx), U(MEMFreeToExpHeap), U(MEMGetAllocatableSizeForExpHeapEx),
     U(MEMGetSizeForMBlockExpHeap), U(MEMGetTotalFreeSizeForExpHeap), U(MEMGetBaseHeapHandle),
     { "MEMCreateFrmHeapEx", (void *)frm_create }, { "MEMDestroyFrmHeap", (void *)frm_destroy }, U(MEMAllocFromFrmHeapEx), U(MEMGetAllocatableSizeForFrmHeapEx), U(MEMFreeToFrmHeap), U(MEMRecordStateForFrmHeap), U(MEMFreeByStateToFrmHeap),
+    U(MEMVisitAllocatedForExpHeap), U(MEMInitBlockHeap), U(MEMDestroyBlockHeap), U(MEMAddBlockHeapTracking), U(MEMAllocFromBlockHeapEx), U(MEMAllocFromBlockHeapAt), U(MEMFreeToBlockHeap), U(MEMGetAllocatableSizeForBlockHeapEx),
+    U(MEMGetTotalFreeSizeForBlockHeap), U(MEMGetTrackingLeftInBlockHeap),
     D(MEMAllocFromDefaultHeap), D(MEMAllocFromDefaultHeapEx), D(MEMFreeToDefaultHeap), { NULL, NULL }
 };

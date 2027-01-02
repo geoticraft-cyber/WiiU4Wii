@@ -52,16 +52,26 @@ void  xheap_free(void *heap, void *p);
 u32   xheap_largest(void *heap, u32 align);
 
 // --- loader / files ----------------------------------------------------
-typedef struct { char *path; u32 off, size; bool dir; } PakEntry;
+typedef struct { char *path; u64 off; u32 size, hash; u16 cl; bool dir; } PakEntry;     // cl: which part of a disc
 typedef struct {
     char path[256], title[96], author[64];
-    char root[200]; bool retail;        // dumped folder: root holds code/, content/, meta/
-    FILE *f; bool wuhb;
+    char root[200]; bool retail, camera; /* camera: played with a camera of its own, see input.c */        // dumped folder: root holds code/, content/, meta/
+    FILE *f; bool wuhb, disc;           // wuhb: files come from ent; disc: a .wua, .wux or .wud (disc.c)
+    const PakEntry *rpx;
     u32 rpx_off; PakEntry *ent; int nent;
 } Title;
 bool title_open(Title *t, const char *path);
 void title_close(Title *t);
 extern Title g_title;
+bool camera_title(const char *name);                   // played with a camera of its own: the Nunchuk moves it (input.c)
+void fs_saves_on_usb(void);
+void fat_with_exfat(void); unsigned fat_map(int fd, unsigned *table, unsigned words);     // fat/fat_driver.c
+bool disc_is(const char *path);                // by its name
+bool disc_open(Title *t, const char *path); void disc_close(void);
+bool disc_read(const PakEntry *e, u32 off, void *p, u32 n); bool disc_page(const PakEntry *e, u32 off, void *p, u32 n);
+u32  disc_used(void);                          // bytes of g_disc_mem that must stay
+extern u8 *g_disc_mem; extern u32 g_disc_size; extern const char *g_disc_why; extern char g_disc_has[160];
+u32  pak_hash(const char *path); PakEntry *pak_find(Title *t, const char *path);
 typedef struct { u32 entry, preinit, stack; } Module;
 bool rpx_load(Title *t, Module *m);
 u32  rpx_image_size(Title *t, u32 *text);
@@ -69,6 +79,7 @@ u32  rpx_image_size(Title *t, u32 *text);
 // --- threads -----------------------------------------------------------
 void sched_init(void);
 size_t sched_fread(void *p, size_t n, FILE *f);  // fread that tells sched_vsync that the title is loading
+void sched_note_read(u32 bytes);               // the same for reads that do not go through it
 void sched_vsync(void);                        // wait for the next frame, or not, if late
 int  sched_run_main(const Module *m);          // returns when the title exits
 void *sched_host_thread(void (*fn)(void), int prio, const char *name);
@@ -78,9 +89,13 @@ extern u32 g_core_slices[3];
 extern GXRModeObj *g_rmode;
 extern bool g_show_drc, g_quit, g_in_menu, g_prog;     // g_prog: 480p, not 480i
 extern u32 g_frames;                          // frames the title has finished
-void video_init(void);
+void video_init(void); void video_mode(void); extern bool g_cable;     // mode: again, after the option has changed (menu only); cable: a component cable
+void fatal_show(const char *why, void *ctx) __attribute__((noreturn));   // red screen with what is known; ctx: PPCContext or NULL
+#define NLAST 16
+extern char g_last[NLAST][78]; extern u32 g_lastn;
 void video_present(bool vsync); void video_copy(void); void video_flip(bool vsync);
 void gfx_begin2d(float w, float h);
+void video_shape(void);  u32 video_shrink(void); extern u32 g_gh;                      // lines of the picture of a retail title, from the option "tv"
 void gfx_quad(float x, float y, float w, float h, u32 rgba);
 void gfx_text(float x, float y, float cw, float ch, u32 rgba, const char *s);
 void gfx_tex2d(void *tex, u16 w, u16 h, u8 fmt, float dw, float dh);

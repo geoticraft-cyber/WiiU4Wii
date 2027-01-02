@@ -1,0 +1,3 @@
+FatFs (ChaN, with devkitPro's changes: github.com/devkitPro/fatfs-mod) and the FAT part of
+libdvm (fincs, devkitPro: github.com/devkitPro/libdvm). Here because the libfat that comes with
+devkitPro is built without exFAT. Changed: exFAT and fast seek are on in ffconf.h; the end of fat_driver.c.

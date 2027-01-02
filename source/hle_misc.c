@@ -35,10 +35,13 @@ static OSTime OSGetTime_(void) {
 // ---- debug / process -------------------------------------------------------
 // libogc's report path takes the EXI lock without waiting; two threads logging
 // at once can leave it held and silence the log for good, so serialise it.
+char g_last[NLAST][78]; u32 g_lastn;
 void cafe_vlog(const char *pre, const char *f, va_list a) {
     char b[512]; int n = snprintf(b, sizeof b, "%s", pre);
     vsnprintf(b + n, sizeof b - n, f, a);
-    PPCIrqState s = PPCIrqLockByMsr(); SYS_Report("%s%s", b, *pre ? "\n" : ""); PPCIrqUnlockByMsr(s);
+    PPCIrqState s = PPCIrqLockByMsr(); SYS_Report("%s%s", b, *pre ? "\n" : "");
+    if (*pre) { strncpy(g_last[g_lastn++ % NLAST], b + 7, sizeof g_last[0] - 1); }           // for the screen that says why it stopped
+    PPCIrqUnlockByMsr(s);
 }
 void cafe_log(const char *f, ...) { va_list a; va_start(a, f); cafe_vlog("[cafe] ", f, a); va_end(a); }
 static void OSReport_(const char *f, ...) { va_list a; va_start(a, f); cafe_vlog("", f, a); va_end(a); }
@@ -56,8 +59,20 @@ static u64 title_id(void) { return 0x000500004D155555ull; }
 static int neg(void) { return -1; }
 static u32 OSEffectiveToPhysical_(u32 a) { return a & 0x3fffffff; }
 static void *g_set(void *d, int v, u32 n) { vm_discard(d, n); return memset(d, v, n); }
-static void *g_move(void *d, const void *s, u32 n) { if ((u32)d + n <= (u32)s || (u32)s + n <= (u32)d) vm_discard(d, n); return memmove(d, s, n); }
-static void *OSBlockMove_(void *d, const void *s, u32 n, BOOL f) { g_move(d, s, n); if (f) DCFlushRange(d, n); return d; }
+// A negative length: Terraria's light map, moved by more than its own height when the camera jumps into a new world. Nothing of it is worth keeping.
+static void *g_move(void *d, const void *s, u32 n) { if ((s32)n <= 0) { if (n) { static u8 told; if (told < 5) told++, LOG("a copy of %d bytes left out", (int)n); } return d; } if ((u32)d + n <= (u32)s || (u32)s + n <= (u32)d) vm_discard(d, n); return memmove(d, s, n); }
+// The caches. What a title flushes, it flushes for a GPU and for devices that do not exist here: paged memory is read by
+// the CPU alone, or by code that looks after the cache itself, and a flush would only fetch pages from the swap file. What it
+// declares invalid was written by the Wii U's disc drive or GPU past the cache. Here the CPU wrote it, and it may be nowhere
+// but in the cache: to really throw it away would lose whole files. Emulators without caches do not show that.
+static void DCFlush_(void *p, u32 n) { if (!VM_IS(p)) DCFlushRange(p, n); }
+static void DCStore_(void *p, u32 n) { if (!VM_IS(p)) DCStoreRange(p, n); }
+#ifdef INVLOG
+static void DCInv_(void *p, u32 n) { static int k; if (k++ < 40 || k % 1000 == 0) LOG("INV %d: %p %u from %p", k, p, (unsigned)n, __builtin_return_address(0)); DCStore_(p, n); }
+#else
+#define DCInv_ DCStore_
+#endif
+static void *OSBlockMove_(void *d, const void *s, u32 n, BOOL f) { g_move(d, s, n); if (f) DCFlush_(d, n); return d; }
 static void *OSBlockSet_(void *d, u8 v, u32 n) { return g_set(d, v, n); }
 static void OSMemoryBarrier_(void) { __asm__ volatile("sync"); }
 
@@ -159,6 +174,25 @@ static void OSTicksToCalendarTime_(OSTime t, OSCalendarTime *c) {
     c->tm_msec = t % (g_tbms * 1000) / g_tbms;
 }
 static void OSConsoleWrite_(const char *s, u32 n) { LOG("console: %.*s", (int)n, s); }
+static u32 OSGetStackPointer_(void) { u32 r; __asm__ volatile("mr %0,1" : "=r"(r)); return r; }
+#include "sysfont.inc"
+#include "opt.h"
+// The console's own fonts (0 Chinese, 1 Korean, 2 standard, 3 Taiwanese). They are not ours to ship: a file from the user's own
+// console is used if it is there (/wiiu/fonts/CafeStd.ttf and so on), else a plain free one with Latin letters.
+void *title_alloc(u32 n, s32 align); void title_free(void *p);
+static BOOL shared(u32 t, u32 f, void **p, u32 *n) {
+    static const char *const N[] = { "CafeCn", "CafeKr", "CafeStd", "CafeTw" }; static struct { void *p; u32 n; } c[4];
+    if (t > 3) { if (p) *p = NULL; if (n) *n = 0; return FALSE; }
+    for (int k = 0; k < 2 && !c[t].p; k++) {
+        char b[48]; snprintf(b, sizeof b, "%s:/wiiu/fonts/%s.ttf", (k ? !g_store_usb : g_store_usb) ? "usb" : "sd", N[t]); FILE *h = fopen(b, "rb"); if (!h) continue;
+        fseek(h, 0, SEEK_END); long z = ftell(h); fseek(h, 0, SEEK_SET); u8 *q = z > 64 && z < 16 << 20 ? title_alloc(z, 64) : NULL, *m = q ? malloc(16384) : NULL; long at = 0;      // through a buffer: the title's memory may be swapped out
+        while (m && at < z) { size_t r = fread(m, 1, z - at < 16384 ? z - at : 16384, h); if (!r) break; memcpy(q + at, m, r); at += r; }
+        free(m); fclose(h); if (q && at == z) { c[t].p = q; c[t].n = z; LOG("font %s: %ld KB", b, z >> 10); } else if (q) title_free(q);
+    }
+    if (!c[t].p) { c[t].p = (void *)k_sysfont; c[t].n = SYSFONT_SIZE; LOG("font %s: the built-in one", N[t]); }
+    if (p) *p = c[t].p; if (n) *n = c[t].n; return TRUE;
+}
+static u32 persistent(void) { return 0x80000001; }
 static int bspver(u32 *v) { *v = 0x25100028; return 0; }
 static u32 mplsize(void) { return 0x5a0; }
 
@@ -167,8 +201,9 @@ static u32 mplsize(void) { return 0x5a0; }
 const HleSym sym_misc[] = {
     { "_iob", s_iob }, { "__stdio_cleanup", &s_nullp[3] }, { "environ", &s_nullp[4] }, { "__gh_FOPEN_MAX", &s_fopenmax }, { "__atexit_cleanup", &s_nullp[0] }, { "__cpp_exception_init_ptr", &s_nullp[1] }, { "__cpp_exception_cleanup_ptr", &s_nullp[2] },
     R(__ghsLock, ghs_lock), R(__ghsUnlock, ghs_unlock), R(__gh_set_errno, ghs_errno), R(__ghs_flock_ptr, flock_ptr), R(__ghs_flock_file, zero), R(__ghs_funlock_file, zero), R(__PPCExit, title_exit),
-    R(memcpy, g_move), R(memmove, g_move), R(memset, g_set), U(DCZeroRange), R(DCFlushRangeNoSync, DCFlushRange), R(ENVGetEnvironmentVariable, ENVGet_), U(OSTicksToCalendarTime), U(OSConsoleWrite),
-    R(bspGetHardwareVersion, bspver), R(OSIsAddressRangeDCValid, yes), R(OSEnforceInorderIO, OSMemoryBarrier_), R(OSDriver_Register, zero), R(KPADGetMplsWorkSize, mplsize), R(IMIsAPDEnabledBySysSettings, zero),
+    R(memcpy, g_move), R(memmove, g_move), R(memset, g_set), U(DCZeroRange), R(DCFlushRangeNoSync, DCFlush_), R(ENVGetEnvironmentVariable, ENVGet_), U(OSTicksToCalendarTime), U(OSConsoleWrite),
+    R(bspGetHardwareVersion, bspver), R(OSIsAddressRangeDCValid, yes), R(OSEnforceInorderIO, OSMemoryBarrier_), R(OSDriver_Register, zero), R(KPADGetMplsWorkSize, mplsize), U(OSGetStackPointer), R(OSGetSharedData, shared), R(GetPersistentIdEx__Q2_2nn3actFUc, persistent), R(OSSetScreenCapturePermission, yes), R(OSEnableForegroundExit, zero), R(OSBlockThreadsOnExit, zero),
+    R(OSReadRegister16, zero), R(OSWriteRegister16, zero), R(__OSReadRegister32Ex, zero), R(__OSWriteRegister32Ex, zero), R(UCDeleteSysConfig, zero), R(UCWriteSysConfig, zero), R(SYSLaunchSettings, zero), R(WENCGetEncodeData, zero), R(__ghs_ftrylock_file, zero), R(VPADControlMotor, zero), R(VPADSetSensorBar, zero), R(VPADStopMotor, zero), R(KPADDisableDPD, zero), R(KPADEnableDPD, zero), R(KPADInitEx, zero), R(WPADCanSendStreamData, zero), R(WPADControlMotor, zero), R(WPADControlSpeaker, zero), R(WPADDisconnect, zero), R(WPADRegisterAllocator, zero), R(WPADSendStreamData, zero), R(IMIsAPDEnabledBySysSettings, zero),
     R(GetNumOfAccounts__Q2_2nn3actFv, yes), R(GetSlotNo__Q2_2nn3actFv, yes), R(IsSlotOccupied__Q2_2nn3actFUc, yes),
     R(__ct__Q3_2nn4boss10TaskResultFQ2_2nn6Result, ident), R(__ct__Q3_2nn4boss15NbdlTaskSettingFv, ident), R(__ct__Q3_2nn4boss17PlayReportSettingFv, ident), R(__ct__Q3_2nn4boss4TaskFv, ident),
     R(__ct__Q3_2nn4boss5TitleFUiQ3_2nn4boss7TitleID, ident), R(__ct__Q3_2nn4boss7TitleIDFUL, ident), R(__dt__Q3_2nn4boss15NbdlTaskSettingFv, zero), R(__dt__Q3_2nn4boss17PlayReportSettingFv, zero),
@@ -176,7 +211,7 @@ const HleSym sym_misc[] = {
 
     U(OSGetSystemInfo), U(OSGetSystemTime), U(OSGetTime), R(OSGetTick, OSGetSystemTime_), U(OSReport), U(__os_snprintf), U(OSFatal), R(exit, title_exit), R(_Exit, title_exit),
     R(OSIsDebuggerPresent, no), R(OSIsDebuggerInitialized, no), R(OSSavesDone_ReadyToRelease, zero), U(OSEffectiveToPhysical), U(OSBlockMove), U(OSBlockSet), U(OSMemoryBarrier),
-    R(DCFlushRange, DCFlushRange), R(DCStoreRange, DCStoreRange), R(DCInvalidateRange, DCInvalidateRange),
+    R(DCFlushRange, DCFlush_), R(DCStoreRange, DCStore_), R(DCInvalidateRange, DCInv_),
     R(OSCompareAndSwapAtomicEx, casex), R(OSCompareAndSwapAtomic, cas), R(OSSwapAtomic, swp), R(OSAddAtomic, add),
     U(OSDynLoad_Acquire), U(OSDynLoad_FindExport), R(OSDynLoad_Release, zero), U(OSDynLoad_SetAllocator), U(OSDynLoad_GetAllocator),
     R(OSGetTitleID, title_id), R(OSEnableHomeButtonMenu, yes), R(UCOpen, yes), R(UCClose, zero), U(UCReadSysConfig), R(MCP_Open, yes), R(MCP_Close, zero), U(MCP_GetSysProdSettings),
@@ -188,7 +223,7 @@ const HleSym sym_misc[] = {
     R(ACInitialize, zero), R(ACFinalize, zero), R(ACConnectAsync, zero), R(ACClose, zero), R(socket_lib_init, zero), R(socket_lib_finish, zero), R(socket, neg), R(socketclose, zero),
     R(setsockopt, neg), R(send, neg), R(sendto, neg), R(recv, neg), R(socketlasterr, zero), R(set_multicast_state, zero), R(htonl, hle_htonl), R(htons, hle_htons), { NULL, NULL }
 };
-static u64 DMAECopyMem_(void *d, const void *s, u32 words, u32 swap) { memcpy(d, s, words * 4); DCFlushRange(d, words * 4); return 1; }
+static u64 DMAECopyMem_(void *d, const void *s, u32 words, u32 swap) { memcpy(d, s, words * 4); DCFlush_(d, words * 4); return 1; }
 
 extern const HleSym sym_mem[], sym_online[];
 void *hle_find(const char *name) {

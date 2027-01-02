@@ -8,6 +8,8 @@ typedef struct {
     int shade;                                                 // software GPU: 0 every pixel, 1 2x1, 2 2x2 pixels share a shader run
     bool aa;                                                   // software GPU: the title's own FXAA
 #endif
+    int tv;                                                    // shape of the TV: 0 16:9, 1 4:3, 2 fill the height, 3 all of 16:9
+    int stick;                                                 // the Nunchuk: 0 by title, 1 walks, 2 moves the camera
     bool drc, fps, ab, dpad, catchup;
 } Options;
 // Drawing everything in software is a reference for development only (make SOFTDRAW=1).
@@ -21,6 +23,7 @@ typedef struct {
 #define USE_AA false
 #endif
 extern Options g_opt, g_opt_all;                               // for this title; for titles without settings
+extern bool g_480i;                                            // not 480p, whatever the cable
 extern bool g_store_usb, g_swap_sd;                            // what the menu shows; where the swap file is looked for first
 extern u32 g_font_skips;
 void opt_load(const char *root);

@@ -44,6 +44,7 @@ static int transfer(u32 lba, u32 n, u32 phys, bool read) {
         u32 k = n > 512 ? 512 : n; bool ok = false;
         for (int try = 0; try < 4 && !ok; try++) {
             u32 left = k * 512, at = phys;
+            _drain(); ahb_flush_from(AHB_1); ahb_flush_to(AHB_SDHC);
             W(ADDR, at); W(BLK, k << 16 | 7 << 12 | 512);
             if (!cmd(read ? 18 : 25, s_blockaddr ? lba : lba * 512, R1 | DATA, M_DMA | M_COUNT | M_MULTI | M_STOP | (read ? M_READ : 0))) goto failed;
             for (u32 t = ticks();;) {
@@ -56,6 +57,7 @@ static int transfer(u32 lba, u32 n, u32 phys, bool read) {
                 if (ticks() - t > 1000 * MS) break;
             }
             (void)left;
+            ahb_flush_from(AHB_SDHC); ahb_flush_to(AHB_STARLET);
         failed:
             if (!ok) { con_printf("sd: %s %u+%u failed (%08x), retry %d\n", read ? "read" : "write", lba, k, R(STAT), try); recover(); cmd(12, 0, R1B, 0); wait_reg(PRES, 3, 0, 500); }
         }

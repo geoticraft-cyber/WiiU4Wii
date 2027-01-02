@@ -385,7 +385,7 @@ static OSTime GX2GetRetiredTimeStamp_(void) { return s_retired; }
 static BOOL GX2WaitTimeStamp_(OSTime t) { GX_DrawDone(); if (t > s_submitted) s_submitted = t; s_retired = s_submitted; return TRUE; }
 static void GX2Invalidate_(GX2InvalidateMode m, void *p, uint32_t n) {
     if (!p || !n || n > 0x4000000) return;
-    if (m & GX2_INVALIDATE_MODE_CPU) DCFlushRange(p, n);
+    if (m & GX2_INVALIDATE_MODE_CPU && !VM_IS(p)) DCFlushRange(p, n);
     if (m & (GX2_INVALIDATE_MODE_TEXTURE | GX2_INVALIDATE_MODE_CPU)) tc_dirty(p, n);
 }
 
@@ -398,7 +398,7 @@ static u32 bsz(GX2RBuffer *b) { return (b->elemSize * b->elemCount + 63) & ~63; 
 static BOOL GX2RCreateBuffer_(GX2RBuffer *b) { b->flags &= ~USERMEM; b->buffer = ralloc(b->flags, bsz(b), 256); return b->buffer != NULL; }
 static void GX2RDestroyBufferEx_(GX2RBuffer *b, GX2RResourceFlags f) { if (b->buffer && !(b->flags & USERMEM)) rfree(b->flags, b->buffer); b->buffer = NULL; }
 static void *GX2RLockBufferEx_(GX2RBuffer *b, GX2RResourceFlags f) { return b->buffer; }
-static void GX2RUnlockBufferEx_(GX2RBuffer *b, GX2RResourceFlags f) { if (b->buffer) DCFlushRange(b->buffer, bsz(b)); }
+static void GX2RUnlockBufferEx_(GX2RBuffer *b, GX2RResourceFlags f) { if (b->buffer && !VM_IS(b->buffer)) DCFlushRange(b->buffer, bsz(b)); }
 static void GX2RSetAttributeBuffer_(GX2RBuffer *b, uint32_t i, uint32_t stride, uint32_t off) { GX2SetAttribBuffer_(i, bsz(b), stride, (u8 *)b->buffer + off); }
 static BOOL GX2RCreateSurface_(GX2Surface *s, GX2RResourceFlags f) {
     GX2CalcSurfaceSizeAndAlignment_(s);

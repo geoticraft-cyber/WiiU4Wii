@@ -15,6 +15,14 @@ static int uuid(u8 *o) { for (int i = 0; i < 16; i++) o[i] = i * 17 + 1; return 
 static int mii(u8 *o) { memset(o, 0, 96); return 0; }
 static int pin(u8 *a) { if (a) *a = 0; return 0; }
 static u32 aoc_size(void) { return 0x1000; }
+static int wpad_ready(void) {
+#ifdef PROF
+    static int told; u32 *r = __builtin_return_address(0); if (told++ < 2) SYS_Report("WPADGetStatus from %08x: %08x %08x %08x %08x\n", (unsigned)r, (unsigned)r[0], (unsigned)r[1], (unsigned)r[2], (unsigned)r[3]);
+#endif
+    return 1; }
+static int no_voices(u32 prio, void *cb, void *u, void *setup, void **o) { if (o) *o = NULL; return -0x15; }      // voices of several channels: none free
+static int name_w(u16 *o) { static const char n[] = "Player"; u32 i = 0; do o[i] = n[i]; while (n[i++]); return 0; }
+static int country(char *o) { strcpy(o, "US"); return 0; }
 static const char *ntoa(void) { return "0.0.0.0"; }
 static const char *empty(void) { return ""; }
 static s64 cal2ticks(const OSCalendarTime *c) {
@@ -77,6 +85,17 @@ const HleSym sym_online[] = {
     I(ntohl), I(ntohs), E(recvfrom), E(recvfrom_ex), Z(select), E(sendto_multi), Z(shutdown),
     Z(Close__Q2_2nn2acFv), E(ConnectAsync__Q2_2nn2acFv), E(Connect__Q2_2nn2acFv), E(GetAssignedAddress__Q2_2nn2acFPUl), E(GetAssignedSubnet__Q2_2nn2acFPUl), R(GetConnectStatus__Q2_2nn2acFPQ3_2nn2ac6Status, out0),
     R(GetLastErrorCode__Q2_2nn2acFPUi, out0), Z(Initialize__Q2_2nn2acFv), R(IsApplicationConnected__Q2_2nn2acFPb, out0b),
+    R(WPADGetStatus, wpad_ready), Z(WPADInit), E(WPADRead), Z(WPADGetAddress), Z(WPADSetAutoSleepTime), Z(WPADSetConnectCallback), E(WPADSetDataFormat), Z(WPADSetExtensionCallback), Z(WPADSetSensorBar), Z(KPADShutdown),
+    Z(VPADSetAccParam), Z(VPADSetBtnRepeat), Z(ProcUIInShutdown), Z(ProcUIRegisterCallbackCore), Z(OSGetShutdownReason), Z(NSSLFinish), Z(Finalize__Q2_2nn2acFv),
+    R(AXAcquireMultiVoice, no_voices), Z(AXFreeMultiVoice), Z(AXIsMultiVoiceRunning), Z(AXRegisterExceedCallback), Z(AXSetDeviceVolume), Z(AXSetMultiVoiceAdpcm), Z(AXSetMultiVoiceAdpcmLoop), Z(AXSetMultiVoiceLoop),
+    Z(AXSetMultiVoiceOffsets), Z(AXSetMultiVoiceSrc), Z(AXSetMultiVoiceSrcRatio), Z(AXSetMultiVoiceSrcType), Z(AXSetMultiVoiceState), Z(AXSetMultiVoiceType), Z(AXSetMultiVoiceVe), Z(AXSetVoiceAdpcmLoop),
+    Z(EnableParentalControlCheck__Q2_2nn3actFb), R(GetCountry__Q2_2nn3actFPc, country), R(GetMiiNameEx__Q2_2nn3actFPwUc, name_w), Z(IsParentalControlCheckEnabled__Q2_2nn3actFv),
+    Z(Finalize__Q2_2nn2fpFv), E(GetMyPresence__Q2_2nn2fpFPQ3_2nn2fp10MyPresence), Z(HasLoggedIn__Q2_2nn2fpFv),
+    E(AddCommonData__Q3_2nn3olv15UploadParamBaseFUiPCUcT1), Z(Finalize__Q2_2nn3olvFv), Z(GetDataTypeNum__Q3_2nn3olv15UploadParamBaseCFUi), Z(GetErrorCode__Q2_2nn3olvFRCQ2_2nn6Result), R(GetPostId__Q3_2nn3olv16UploadedPostDataCFv, empty),
+    E(GetResultWithUploadedPostDataByPostApp__Q2_2nn3olvFPQ3_2nn3olv16UploadedPostData), E(Initialize__Q2_2nn3olvFPCQ3_2nn3olv15InitializeParam), Z(SetBodyTextMaxLength__Q3_2nn3olv28UploadPostDataByPostAppParamFUi),
+    Z(SetBodyText__Q3_2nn3olv15UploadParamBaseFPCw), Z(SetFeeling__Q3_2nn3olv15UploadParamBaseFQ3_2nn3olv7Feeling), Z(SetFlags__Q3_2nn3olv15InitializeParamFUi), Z(SetFlags__Q3_2nn3olv28UploadPostDataByPostAppParamFUi),
+    Z(SetWork__Q3_2nn3olv15InitializeParamFPUcUi), Z(SetWork__Q3_2nn3olv28UploadPostDataByPostAppParamFPUcUi), E(UploadPostDataByPostApp__Q2_2nn3olvFPCQ3_2nn3olv28UploadPostDataByPostAppParam), I(__ct__Q3_2nn3olv15InitializeParamFv),
+    I(__ct__Q3_2nn3olv16UploadedPostDataFv), I(__ct__Q3_2nn3olv28UploadPostDataByPostAppParamFv), Z(__dt__Q3_2nn3olv16UploadedDataBaseFv), Z(__dt__Q3_2nn3olv28UploadPostDataByPostAppParamFv),
     Z(KPADEnableMpls), Z(KPADReset), Z(KPADSetConnectCallback), Z(WPADControlDpd), Z(COSWarn), Z(MEMDumpHeap), Z(OSCancelAlarms), Z(OSGetSecurityLevel), R(OSSetThreadRunQuantum, one),
     Z(AXPrepareEfxData), Z(AXRegisterDeviceFinalMixCallback), Z(AXSetDefaultMixerSelect), Z(AXSetDeviceUpsampleStage), Z(AXUserBegin), Z(AXUserEnd),
     Z(MIXDRCInitChannel), Z(MIXInit), Z(MIXInitChannel), Z(MIXSetSoundMode), Z(MIXUpdateSettings), { NULL, NULL }

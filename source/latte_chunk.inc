@@ -8,6 +8,7 @@
 // makes up anew for each picture: those are sent along, and the GPU does the rest, the light from two sides included.
 static struct { u32 key, frame; bool on; Mtx e; int xo; } s_ck; static int s_ckk; static u32 s_ckn, s_ckp;      // which of the three; the state the GPU is in; corners and pages so far
 static struct { const u8 *img; u32 sum; u8 px[16 * 16 * 4] __attribute__((aligned(32))); } *s_lmap; static u8 *s_ramp; static u32 s_lmn;
+static u8 *s_ckdl; enum { CKFULL = 252, CKDL = (3 + CKFULL * 5 + 31) & ~31 };                      // a whole page's worth of quads, as a list the GPU fetches itself
 static u32 s_ckidx[320] __attribute__((aligned(32)));                                          // the numbers 0-255, five times each
 static void chunk_end(void) {
     if (!s_ck.on) return; s_ck.on = false; GXColor k = { 0, 0, 0, 0 };
@@ -58,14 +59,15 @@ static bool chunk_state(void) {
     bool depth = L.db.img && L.depthc & 6, color = (L.colorc >> 4 & 7) != 1 && (L.mask & 15) && (L.ps.cbmask & 15), bl = L.colorc >> 8 & 1; if (!depth && !color) return CNO(2);
     const Tex *tx = NULL; for (int i = 0; i < s_psh->ncf && !tx; i++) if (s_psh->cf[i].type == C_TEX && s_psh->cf[i].n) tx = &s_psh->cf[i].t[0]; if (!tx || tx->unit || big_find(L.tex[1][0].img)) return CNO(3);
     if (!s_lmap) {
-        s_lmap = xheap_alloc(s_heap, 4 * sizeof *s_lmap + 1056, 32); if (!s_lmap) return CNO(4); memset(s_lmap, 0, 4 * sizeof *s_lmap); s_ramp = (u8 *)(((u32)(s_lmap + 4) + 31) & ~31);
+        s_lmap = xheap_alloc(s_heap, 4 * sizeof *s_lmap + 1056 + CKDL, 32); if (!s_lmap) return CNO(4); memset(s_lmap, 0, 4 * sizeof *s_lmap); s_ramp = (u8 *)(((u32)(s_lmap + 4) + 31) & ~31);
         for (int y = 0; y < 4; y++) for (int x = 0; x < 256; x++) s_ramp[(x >> 3) * 32 + y * 8 + (x & 7)] = x; DCFlushRange(s_ramp, 1024);
         u8 *q = (u8 *)s_ckidx; for (int i = 0; i < 256; i++) for (int k = 0; k < 5; k++) *q++ = i;
+        s_ckdl = s_ramp + 1024; memset(s_ckdl, 0, CKDL); s_ckdl[0] = GX_QUADS | GX_VTXFMT3; s_ckdl[2] = CKFULL; memcpy(s_ckdl + 3, s_ckidx, CKFULL * 5); DCFlushRange(s_ckdl, CKDL);
     }
     void *lm = chunk_light(); GTex *gt = lm ? gt_get(0, gt_key(tx, 0, 0)) : NULL; if (!gt || gt->aonly) return CNO(5);
     if (s_ck.frame != s_frame) { s_ck.frame = s_frame; GX_DrawDone(); vm_gpu_done(); }
-    s_vsx = L.vp[2] / 2 * 640 / L.cb[0].w; s_vox = (L.vp[0] + L.vp[2] / 2) * 640 / L.cb[0].w; s_vsy = -L.vp[3] / 2 * 480 / L.cb[0].h; s_voy = (L.vp[1] + L.vp[3] / 2) * 480 / L.cb[0].h; s_vsz = (L.vp[5] - L.vp[4]) / 2;
-    int x0 = L.sc[0] * 640 / L.cb[0].w, y0 = L.sc[1] * 480 / L.cb[0].h, x1 = ((L.sc[0] + L.sc[2]) * 640 + L.cb[0].w - 1) / L.cb[0].w, y1 = ((L.sc[1] + L.sc[3]) * 480 + L.cb[0].h - 1) / L.cb[0].h; if (x1 > 640) x1 = 640; if (y1 > 480) y1 = 480; if (x0 >= x1 || y0 >= y1) return CNO(6);
+    s_vsx = L.vp[2] / 2 * 640 / L.cb[0].w; s_vox = (L.vp[0] + L.vp[2] / 2) * 640 / L.cb[0].w; s_vsy = -L.vp[3] / 2 * GH / L.cb[0].h; s_voy = (L.vp[1] + L.vp[3] / 2) * GH / L.cb[0].h; s_vsz = (L.vp[5] - L.vp[4]) / 2;
+    int x0 = L.sc[0] * 640 / L.cb[0].w, y0 = L.sc[1] * GH / L.cb[0].h, x1 = ((L.sc[0] + L.sc[2]) * 640 + L.cb[0].w - 1) / L.cb[0].w, y1 = ((L.sc[1] + L.sc[3]) * GH + L.cb[0].h - 1) / L.cb[0].h; if (x1 > 640) x1 = 640; if (y1 > GH) y1 = GH; if (x0 >= x1 || y0 >= y1) return CNO(6);
     big_bind(&L.cb[0]); if (depth) big_depth(L.db.img); s_gsrgb = L.cb[0].flags & 4;
     float a = flat ? 0 : C[10][2].f / C[10][3].f, b = C[11][2].f; a += s_vsz ? s_poff / s_vsz : 0; Mtx44 p; memset(p, 0, sizeof p); p[0][0] = p[1][1] = 1; p[2][2] = (1 - a) / 2; p[2][3] = b / 2; p[3][2] = -1; if (flat) { p[2][2] = .5f; p[2][3] = (s_vsz ? s_poff / s_vsz : 0) / 2 - .5f; p[3][2] = 0; p[3][3] = 1; } GX_LoadProjectionMtx(p, flat ? GX_ORTHOGRAPHIC : GX_PERSPECTIVE);
     GX_SetCurrentMtx(GX_PNMTX0); GX_SetViewport(s_vox - s_vsx, s_voy + s_vsy, s_vsx * 2, -s_vsy * 2, L.vp[4], L.vp[5]); GX_SetScissor(x0, y0, x1 - x0, y1 - y0);
@@ -120,6 +122,48 @@ static bool chunk_out(const u8 *p, u32 count) {
         float w = persp ? -c[2] : 1; f &= (c[0] > w) | (c[0] < -w) << 1 | (c[1] > w) << 2 | (c[1] < -w) << 3 | (w < 0) << 4; }
     return f != 0;
 }
+static void chunk_pages(const u8 *p, u32 count) {
+    if (chunk_out(p, count)) return; fifo_wait(); s_solid++; s_deep++; s_gdraws++; s_gtris += count / 2; s_ckn += count;
+    static u8 loose[32][64]; u32 nl = 0, at[33]; int xo = *(const s16 *)(p + 14); chunk_mtx(xo); bool idx = false;
+    while (count) {                                              // 32 pages at a time
+        u32 off = (u32)p & 4095, n = (32 * 4096 - off) / 16 & ~3; if (n > count) n = count; s_ckp += (off + n * 16 + 4095) / 4096;
+        if (!vm_gpu(p, n * 16, at)) { GX_DrawDone(); vm_gpu_done(); GX_InvVtxCache(); if (!vm_gpu(p, n * 16, at)) return; }
+        for (u32 a = off & ~31, e = off + n * 16; a < e; a += 32) asm volatile("dcbst 0,%0" :: "r"(at[a >> 12] + (a & 4095))); asm volatile("sync");
+        for (u32 i = 0; i < n; ) {
+            u32 o = off + i * 16, pg = o >> 12, r = (4096 - (o & 4095)) / 16; if (r > n - i) r = n - i; if (r > 252) r = 252; r &= ~3;      // number 255 tells the GPU to leave a corner out
+             const u8 *v = p + i * 16; int x = *(const s16 *)(v + 14);
+            if (r && *(const s16 *)(v + r * 16 - 2) != x) { u32 k = 4; while (k < r && *(const s16 *)(v + k * 16 + 14) == x) k += 4; r = k; }      // two chunks in one page
+            if (x != xo) { chunk_loose(loose, nl); idx = idx && !nl; nl = 0; chunk_mtx(xo = x); }
+            if (!r) { memcpy(loose[nl++], v, 64); i += 4; if (nl == 32) { chunk_loose(loose, nl); nl = 0; idx = false; } continue; }
+            if (!idx) { idx = true; for (int k = 0; k < 5; k++) GX_SetVtxDesc(k_ckva[k], GX_INDEX8); }
+            u8 *q = (u8 *)at[pg] + (o & 4095); for (int k = 0; k < 5; k++) GX_SetArray(k_ckva[k], q + k_ckof[k], 16);
+            i += r; if (r == CKFULL) { GX_CallDispList(s_ckdl, CKDL); continue; }
+            GX_Begin(GX_QUADS, GX_VTXFMT3, r); for (u32 k = 0, e = r / 4 * 5; k < e; k++) wgPipe->U32 = s_ckidx[k]; GX_End();
+        }
+        p += n * 16; count -= n;
+    }
+    chunk_loose(loose, nl);
+}
+// The next piece of terrain, with nothing changed but where it stands and where its corners are: hundreds of times in a row.
+static bool chunk_next(u32 mode, u32 count, u32 base, u32 inst) {
+#if defined(CKTEST) || defined(INVLOG)
+    if (s_swaps & 64) return false;
+#endif
+    if (!s_cksame || !s_ck.on || s_ck.frame != s_frame || mode != 19 || inst > 1 || L.ab[0].stride != 16) return false; count &= ~3;
+    const u8 *p = L.ab[0].p + base * 16; if (!L.ab[0].p || (u32)p & 3 || (base + count) * 16 > L.ab[0].size + 15) return false;
+    const V (*C)[4] = L.ur[0]; bool flat = C[11][3].f == 1 && !C[10][3].f && !C[9][3].f && !C[8][3].f;
+    for (int i = 0; i < 3; i++) {
+        int r = i < 2 ? i : flat ? 2 : 3; float *e = s_ck.e[i], a = C[8][r].f, b = C[9][r].f, c = C[10][r].f, d = C[11][r].f; if (r == 3) a = -a, b = -b, c = -c, d = -d;
+        for (int k = 0; k < 4; k++) e[k] = a * C[k][0].f + b * C[k][1].f + c * C[k][2].f + d * C[k][3].f; e[3] += e[1] * C[18][1].f + e[2] * C[18][2].f;
+    }
+#ifdef PROF
+    s_fastn++;
+#endif
+#if defined(CKTEST) || defined(INVLOG)
+    { Mtx was; memcpy(was, s_ck.e, sizeof was); u32 k = s_ck.key; s_ckk = 0; bool ok = chunk_state(); float off = 0; for (int i = 0; i < 12; i++) { float q = fabsf(((float *)was)[i] - ((float *)s_ck.e)[i]); if (q > off) off = q; } static u32 told, all; all++; if ((!ok || k != s_ck.key || off > .01f) && told++ < 40) SYS_Report("CKTEST frame %u of %u: ok %d key %08x %08x off %f n %u base %u\n", (unsigned)s_frame, (unsigned)all, ok, (unsigned)k, (unsigned)s_ck.key, off, (unsigned)count, (unsigned)base); }
+#endif
+    s_ndraw++; if (count) chunk_pages(p, count); return true;
+}
 static bool chunk_draw(u32 mode, u32 count, const void *ix, u32 base, u32 inst) {
     if (mode != 19 || ix || inst > 1 || !s_vsh || !s_psh || (s_ckk = chunk_is()) < 0) return CNO(20); count &= ~3; if (!count) return true;
     if (s_ckk) {
@@ -135,22 +179,5 @@ static bool chunk_draw(u32 mode, u32 count, const void *ix, u32 base, u32 inst) 
         return true;
     }
     const u8 *p = L.ab[0].p + base * 16; if (!L.ab[0].p || L.ab[0].stride != 16 || (u32)p & 3 || (base + count) * 16 > L.ab[0].size + 15 || s_nat != 2 || s_at[0].a->offset || s_at[1].a->offset != 8) return CNO(21);
-    if (!chunk_state()) return false; if (chunk_out(p, count)) return true; fifo_wait(); s_solid++; s_deep++; s_gdraws++; s_gtris += count / 2; s_ckn += count;
-    static u8 loose[32][64]; u32 nl = 0, at[33]; int xo = *(const s16 *)(p + 14); chunk_mtx(xo); bool idx = false;
-    while (count) {                                              // 32 pages at a time
-        u32 off = (u32)p & 4095, n = (32 * 4096 - off) / 16 & ~3; if (n > count) n = count; s_ckp += (off + n * 16 + 4095) / 4096;
-        if (!vm_gpu(p, n * 16, at)) { GX_DrawDone(); vm_gpu_done(); GX_InvVtxCache(); if (!vm_gpu(p, n * 16, at)) return true; }
-        for (u32 a = off & ~31, e = off + n * 16; a < e; a += 32) asm volatile("dcbst 0,%0" :: "r"(at[a >> 12] + (a & 4095))); asm volatile("sync");
-        for (u32 i = 0; i < n; ) {
-            u32 o = off + i * 16, pg = o >> 12, r = (4096 - (o & 4095)) / 16; if (r > n - i) r = n - i; r &= ~3; const u8 *v = p + i * 16; int x = *(const s16 *)(v + 14);
-            if (r && *(const s16 *)(v + r * 16 - 2) != x) { u32 k = 4; while (k < r && *(const s16 *)(v + k * 16 + 14) == x) k += 4; r = k; }      // two chunks in one page
-            if (x != xo) { chunk_loose(loose, nl); idx = idx && !nl; nl = 0; chunk_mtx(xo = x); }
-            if (!r) { memcpy(loose[nl++], v, 64); i += 4; if (nl == 32) { chunk_loose(loose, nl); nl = 0; idx = false; } continue; }
-            if (!idx) { idx = true; for (int k = 0; k < 5; k++) GX_SetVtxDesc(k_ckva[k], GX_INDEX8); }
-            u8 *q = (u8 *)at[pg] + (o & 4095); for (int k = 0; k < 5; k++) GX_SetArray(k_ckva[k], q + k_ckof[k], 16);
-            GX_Begin(GX_QUADS, GX_VTXFMT3, r); for (u32 k = 0, e = r / 4 * 5; k < e; k++) wgPipe->U32 = s_ckidx[k]; GX_End(); i += r;
-        }
-        p += n * 16; count -= n;
-    }
-    chunk_loose(loose, nl); return true;
+    if (!chunk_state()) return false; chunk_pages(p, count); s_cksame = true; return true;
 }

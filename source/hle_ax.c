@@ -23,7 +23,14 @@ static void mix(V *v, s32 *out) {
     u32 vol = v->v.volume, l = (vol * v->vl) >> 15, r = (vol * v->vr) >> 15;    // 0x8000 = unity
     u32 pos = o->currentOffset, frac = v->frac, step = v->step;
     const s16 *p16 = o->data; const s8 *p8 = o->data;
-    if (!o->data || o->dataType == AX_VOICE_FORMAT_ADPCM) return;
+    if (!o->data) return;
+    if (o->dataType == AX_VOICE_FORMAT_ADPCM) {                // silent, but a sound that plays once has to end: titles wait for it. 2 of 16 nibbles are a header.
+        if (o->loopingEnabled) return;
+        frac += step * FRAME; u32 n = frac >> 16; n += ((pos & 15) - 2 + n) / 14 * 2;
+        if (pos > o->endOffset || o->endOffset - pos <= n) { o->currentOffset = o->endOffset; v->v.state = AX_VOICE_STATE_STOPPED; v->frac = 0; }
+        else { o->currentOffset = pos + n; v->frac = frac & 0xffff; }
+        return;
+    }
     for (int i = 0; i < FRAME; i++) {
         u32 nx = pos != o->endOffset ? pos + 1 : o->loopingEnabled ? o->loopOffset : pos;
         s32 a, b;
@@ -71,6 +78,9 @@ static void ax_main(void) {
     }
 }
 
+#ifdef THREADS
+void ax_say(void) { SYS_Report("THRA play %u fill %u\n", (unsigned)s_play, (unsigned)s_fill); }
+#endif
 static void AXInitWithParams_(AXInitParams *p) {
     s_run = true;
     if (!s_init) { s_init = true; sched_host_thread(ax_main, 0x20, "AX"); }
@@ -81,7 +91,8 @@ static BOOL AXIsInit_(void) { return s_run; }
 static uint32_t AXGetInputSamplesPerFrame_(void) { return FRAME; }
 static uint32_t AXGetInputSamplesPerSec_(void) { return 48000; }
 static AXResult AXRegisterAppFrameCallback_(AXFrameCallback cb) { for (int i = 0; i < 4; i++) if (!s_cb[i]) { s_cb[i] = cb; return 0; } return -1; }
-static void AXRegisterFrameCallback_(AXFrameCallback cb) { static AXFrameCallback o; for (int i = 0; i < 4; i++) if (o && s_cb[i] == o) s_cb[i] = NULL; if ((o = cb)) AXRegisterAppFrameCallback_(cb); }
+// The title gets the function that was there before, and may call it from its own.
+static AXFrameCallback AXRegisterFrameCallback_(AXFrameCallback cb) { static AXFrameCallback o; AXFrameCallback was = o; for (int i = 0; i < 4; i++) if (o && s_cb[i] == o) s_cb[i] = NULL; if ((o = cb)) AXRegisterAppFrameCallback_(cb); return was; }
 static AXResult AXDeregisterAppFrameCallback_(AXFrameCallback cb) { for (int i = 0; i < 4; i++) if (s_cb[i] == cb) s_cb[i] = NULL; return 0; }
 static AXVoice *AXAcquireVoice_(uint32_t prio, AXVoiceCallbackFn cb, void *ctx) {
     for (int i = 0; i < NV; i++) if (!s_v[i].used) {
@@ -112,10 +123,27 @@ static AXResult AXSetVoiceDeviceMix_(AXVoice *v, AXDeviceType t, uint32_t id, AX
     if (t == AX_DEVICE_TYPE_TV) { VV(v)->vl = m[0].bus[0].volume; VV(v)->vr = m[1].bus[0].volume; }
     return 0;
 }
+// The older names and forms. An offset "Ex" counts from an address that comes with it.
+static s32 from(AXVoice *v, const void *base) { s32 d = (u32)v->offsets.data - (u32)base; return v->offsets.dataType == AX_VOICE_FORMAT_LPCM16 ? d / 2 : v->offsets.dataType == AX_VOICE_FORMAT_ADPCM ? d * 2 : d; }
+static u32 AXGetVoiceCurrentOffsetEx_(AXVoice *v, const void *base) { return v->offsets.currentOffset + from(v, base); }
+static void AXSetVoiceEndOffsetEx_(AXVoice *v, u32 o, const void *base) { v->offsets.endOffset = o - from(v, base); }
+static void AXSetVoiceLoopOffsetEx_(AXVoice *v, u32 o, const void *base) { v->offsets.loopOffset = o - from(v, base); }
+static void AXSetVoiceSrc_(AXVoice *v, const u16 *s) { PPCIrqState i = PPCIrqLockByMsr(); VV(v)->step = (u32)s[0] << 16 | s[1]; VV(v)->frac = s[2]; PPCIrqUnlockByMsr(i); }
+static void AXSetVoicePriority_(AXVoice *v, u32 p) { v->priority = p; }
+static int lpf(u32 f, u16 *a, u16 *b) { *a = 0x7fff; *b = 0; return 0; }
+static int decode(const void *s, s16 *d, int n, void *c) { if (n > 0) memset(d, 0, n * 2); return 0; }        // no ADPCM sound yet
+static int out2(u32 a, u32 *o) { if (o) *o = 0; return 0; }
+static int zero(void) { return 0; }
+static int one(void) { return 1; }
 #define U(n) { #n, (void *)n##_ }
+#define R(n, f) { #n, (void *)(f) }
 const HleSym sym_ax[] = {
     U(AXInit), U(AXInitWithParams), U(AXQuit), U(AXIsInit), U(AXGetInputSamplesPerFrame), U(AXGetInputSamplesPerSec), U(AXRegisterAppFrameCallback), U(AXRegisterFrameCallback),
     U(AXDeregisterAppFrameCallback), U(AXAcquireVoice), U(AXFreeVoice), U(AXVoiceBegin), U(AXVoiceEnd), U(AXGetVoiceLoopCount), U(AXGetVoiceOffsets),
     U(AXSetVoiceOffsets), U(AXSetVoiceCurrentOffset), U(AXSetVoiceEndOffset), U(AXSetVoiceLoopOffset), U(AXSetVoiceLoop), U(AXSetVoiceState),
-    U(AXIsVoiceRunning), U(AXSetVoiceType), U(AXSetVoiceSrcType), U(AXSetVoiceSrcRatio), U(AXSetVoiceVe), U(AXSetVoiceDeviceMix), { NULL, NULL }
+    U(AXIsVoiceRunning), U(AXSetVoiceType), U(AXSetVoiceSrcType), U(AXSetVoiceSrcRatio), U(AXSetVoiceVe), U(AXSetVoiceDeviceMix),
+    R(AXAcquireVoiceEx, AXAcquireVoice_), R(AXRegisterCallback, AXRegisterFrameCallback_), R(AXCheckVoiceOffsets, one), R(AXComputeLpfCoefs, lpf), R(AXDecodeAdpcmData, decode), R(AXGetDeviceFinalMixCallback, out2), R(AXGetDeviceMode, out2),
+    U(AXGetVoiceCurrentOffsetEx), U(AXSetVoiceEndOffsetEx), U(AXSetVoiceLoopOffsetEx), U(AXSetVoiceSrc), U(AXSetVoicePriority),
+    R(AXGetSwapProfile, zero), R(AXInitProfile, zero), R(AXRegisterAuxCallback, zero), R(AXRegisterDRCCallback, zero), R(AXRmtAdvancePtr, zero), R(AXRmtGetSamples, zero), R(AXRmtGetSamplesLeft, zero), R(AXSetAuxReturnVolume, zero), R(AXSetDRCVSMode, zero), R(AXSetMode, zero), R(AXSetVoiceAdpcm, zero), R(AXSetVoiceBiquad, zero), R(AXSetVoiceBiquadCoefs, zero), R(AXSetVoiceLpf, zero), R(AXSetVoiceLpfCoefs, zero), R(AXSetVoiceMix, zero), R(AXSetVoiceMixerSelect, zero), R(AXSetVoiceRmtIIR, zero), R(AXSetVoiceRmtIIRCoefs, zero), R(AXSetVoiceRmtOn, zero), R(AXUserIsProtected, zero), R(MIXSetInput, zero),
+    { NULL, NULL }
 };

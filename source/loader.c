@@ -10,8 +10,10 @@
 
 Title g_title;
 
-static bool rd(FILE *f, u32 off, void *p, u32 n) {
-    return fseek(f, off, SEEK_SET) == 0 && fread(p, 1, n, f) == n;
+bool szs_hook(u32 *w, u32 n);
+static bool rd(Title *t, u32 off, void *p, u32 n) {
+    if (t->disc) return disc_read(t->rpx, off, p, n);
+    return fseek(t->f, off, SEEK_SET) == 0 && fread(p, 1, n, t->f) == n;
 }
 
 // ---- WUHB --------------------------------------------------------------
@@ -25,7 +27,7 @@ static void add_entry(Title *t, const char *dir, const char *name, u32 nlen, u32
     PakEntry *e = &t->ent[t->nent++];
     e->path = malloc(strlen(dir) + nlen + 2);
     sprintf(e->path, "%s%s%.*s", dir, nlen ? "/" : "", (int)nlen, name);
-    e->off = off; e->size = size; e->dir = d;
+    e->off = off; e->size = size; e->dir = d; e->cl = 0; e->hash = pak_hash(e->path);
 }
 
 static void walk(Title *t, const WuhbHdr *h, const u8 *dt, const u8 *ft, u32 o, const char *parent, int depth) {
@@ -49,7 +51,7 @@ static void walk(Title *t, const WuhbHdr *h, const u8 *dt, const u8 *ft, u32 o, 
 static void read_meta(Title *t, u32 off, u32 size) {
     char buf[1024], *save, *l;
     if (size > sizeof buf - 1) size = sizeof buf - 1;
-    if (!rd(t->f, off, buf, size)) return;
+    if (!rd(t, off, buf, size)) return;
     buf[size] = 0;
     for (l = strtok_r(buf, "\r\n", &save); l; l = strtok_r(NULL, "\r\n", &save)) {
         if (!strncmp(l, "longname=", 9)) snprintf(t->title, sizeof t->title, "%s", l + 9);
@@ -57,20 +59,21 @@ static void read_meta(Title *t, u32 off, u32 size) {
     }
 }
 
-static void dumped(Title *t);
+static void dumped(Title *t); static bool packed(Title *t);
 bool title_open(Title *t, const char *path) {
     memset(t, 0, sizeof *t);
     snprintf(t->path, sizeof t->path, "%s", path);
     const char *b = strrchr(path, '/');
     snprintf(t->title, sizeof t->title, "%s", b ? b + 1 : path);
+    if (disc_is(path)) return disc_open(t, path) && packed(t);
     if (!(t->f = fopen(path, "rb"))) return false;
     WuhbHdr h;
-    if (!rd(t->f, 0, &h, sizeof h)) { title_close(t); return false; }
+    if (!rd(t, 0, &h, sizeof h)) { title_close(t); return false; }
     if (h.magic == 0x7f454c46) { dumped(t); return true; }                    // bare RPX
     if (h.magic != 0x57554842 || h.dts > 1 << 20 || h.fts > 1 << 20) { title_close(t); return false; }
     t->wuhb = true;
     u8 *dt = malloc(h.dts), *ft = malloc(h.fts);
-    bool ok = dt && ft && rd(t->f, h.dto, dt, h.dts) && rd(t->f, h.fto, ft, h.fts);
+    bool ok = dt && ft && rd(t, h.dto, dt, h.dts) && rd(t, h.fto, ft, h.fts);
     if (ok) walk(t, &h, dt, ft, 0, "", 0);
     free(dt); free(ft);
     for (int i = 0; i < t->nent; i++) {
@@ -82,6 +85,30 @@ bool title_open(Title *t, const char *path) {
     return true;
 }
 
+static void meta_line(Title *t, char *l) {
+    char *a = strchr(l, '>'), *e = a ? strstr(a, "</") : NULL; if (!e) return; *e = 0;
+    if (!a[1 + strspn(a + 1, " ")]) return;                             // Minecraft leaves these empty
+    if (strstr(l, "<shortname_en ")) snprintf(t->title, sizeof t->title, "%s", a + 1);
+    if (strstr(l, "<publisher_en ")) snprintf(t->author, sizeof t->author, "%s", a + 1);
+}
+// A game in one file: the same three folders, inside it.
+static bool packed(Title *t) {
+    static char b[1024]; PakEntry *m = pak_find(t, "/meta/meta.xml"), *c = pak_find(t, "/code/cos.xml"); u32 cn = 0; static char cos[2048]; const char *why = "no program in it";
+    if (c) { cn = c->size < sizeof cos - 1 ? c->size : sizeof cos - 1; if (!disc_read(c, 0, cos, cn)) cn = 0; } cos[cn] = 0;
+    for (int i = 0; i < t->nent; i++) {
+        const char *p = t->ent[i].path, *x = strrchr(p, '.'); if (strncmp(p, "/code/", 6) || !x || strcasecmp(x, ".rpx")) continue;
+        if (!t->rpx || strstr(cos, p + 6)) t->rpx = &t->ent[i];
+    }
+    if (!m || !t->rpx) { g_disc_why = why; title_close(t); return false; }
+    u32 k = 0, n = 0;                                                  // meta.xml, line by line
+    for (u32 at = 0; at < m->size || n; ) {
+        if (n < sizeof b - 1 && at < m->size) { k = sizeof b - 1 - n; if (k > m->size - at) k = m->size - at; if (!disc_read(m, at, b + n, k)) break; at += k; n += k; }
+        b[n] = 0; char *e = strchr(b, '\n'); k = e ? e - b + 1 : n; if (e) *e = 0; meta_line(t, b); memmove(b, b + k, n - k); n -= k;
+    }
+    const char *s = strrchr(t->path, '/'), *x = strrchr(t->path, '.'); snprintf(t->root, sizeof t->root, "/%.*s", (int)(x - s - 1), s + 1);     // names the folder for saves
+    t->wuhb = t->retail = true; return true;
+}
+
 // <title>/code/x.rpx with <title>/content and <title>/meta beside it, as dumped.
 static void dumped(Title *t) {
     char p[300], l[256]; char *c = strstr(t->path, "/code/"); if (!c) return;
@@ -89,13 +116,12 @@ static void dumped(Title *t) {
     snprintf(p, sizeof p, "%s/meta/meta.xml", t->root); FILE *f = fopen(p, "r"); if (!f) return;
     t->retail = true;
     while (fgets(l, sizeof l, f)) {
-        char *a = strchr(l, '>'), *e = a ? strstr(a, "</") : NULL; if (!e) continue; *e = 0;
-        if (strstr(l, "<shortname_en ")) snprintf(t->title, sizeof t->title, "%s", a + 1);
-        if (strstr(l, "<publisher_en ")) snprintf(t->author, sizeof t->author, "%s", a + 1);
+        meta_line(t, l);
     }
     fclose(f);
 }
 void title_close(Title *t) {
+    if (t->disc) { disc_close(); t->disc = false; t->rpx = NULL; t->ent = NULL; t->nent = 0; return; }
     if (t->f) fclose(t->f);
     for (int i = 0; i < t->nent; i++) free(t->ent[i].path);
     free(t->ent);
@@ -112,23 +138,23 @@ enum { SHT_RELA = 4, SHT_NOBITS = 8, SHT_SYMTAB = 2,
 #define STUB_WORDS 6
 
 // Reads one section front to back, inflating on the fly.
-typedef struct { FILE *f; u32 off, left; bool z; z_stream s; u8 in[8192]; } Stream;
+typedef struct { Title *t; u32 off, left; bool z; z_stream s; u8 in[8192]; } Stream;
 
 static u32 sec_size(Title *t, const Shdr *s) {
     u32 n = s->size;
-    if ((s->flags & SHF_DEFLATED) && s->type != SHT_NOBITS && !rd(t->f, t->rpx_off + s->off, &n, 4)) return 0;
+    if ((s->flags & SHF_DEFLATED) && s->type != SHT_NOBITS && !rd(t, t->rpx_off + s->off, &n, 4)) return 0;
     return n;
 }
 static bool st_open(Stream *st, Title *t, const Shdr *s) {
     memset(&st->s, 0, sizeof st->s);
-    st->f = t->f; st->off = t->rpx_off + s->off; st->left = s->size; st->z = s->flags & SHF_DEFLATED;
+    st->t = t; st->off = t->rpx_off + s->off; st->left = s->size; st->z = s->flags & SHF_DEFLATED;
     if (st->z) { st->off += 4; st->left -= 4; return inflateInit(&st->s) == Z_OK; }
     return true;
 }
 static u32 st_read(Stream *st, void *p, u32 n) {
     if (!st->z) {
         if (n > st->left) n = st->left;
-        if (!rd(st->f, st->off, p, n)) return 0;
+        if (!rd(st->t, st->off, p, n)) return 0;
         st->off += n; st->left -= n;
         return n;
     }
@@ -136,7 +162,7 @@ static u32 st_read(Stream *st, void *p, u32 n) {
     while (st->s.avail_out) {
         if (!st->s.avail_in) {
             u32 c = st->left < sizeof st->in ? st->left : sizeof st->in;
-            if (!c || !rd(st->f, st->off, st->in, c)) break;
+            if (!c || !rd(st->t, st->off, st->in, c)) break;
             st->off += c; st->left -= c; st->s.next_in = st->in; st->s.avail_in = c;
         }
         int r = inflate(&st->s, Z_NO_FLUSH);
@@ -214,11 +240,11 @@ static u8 *xlat(const Bases *b, u32 a) {
 }
 static Shdr *read_shdrs(Title *t, u32 *entry, int *n) {
     u8 eh[52];
-    if (!rd(t->f, t->rpx_off, eh, 52) || *(u32 *)eh != 0x7f454c46 || eh[4] != 1 || eh[5] != 2 ||
+    if (!rd(t, t->rpx_off, eh, 52) || *(u32 *)eh != 0x7f454c46 || eh[4] != 1 || eh[5] != 2 ||
         *(u16 *)(eh + 18) != 20 || *(u16 *)(eh + 16) != 0xFE01) return NULL;
     *entry = *(u32 *)(eh + 24); *n = *(u16 *)(eh + 48);
     Shdr *sh = malloc(*n * sizeof(Shdr));
-    if (sh && !rd(t->f, t->rpx_off + *(u32 *)(eh + 32), sh, *n * sizeof(Shdr))) { free(sh); return NULL; }
+    if (sh && !rd(t, t->rpx_off + *(u32 *)(eh + 32), sh, *n * sizeof(Shdr))) { free(sh); return NULL; }
     return sh;
 }
 static void extents(Title *t, Shdr *sh, int n, u32 *text, u32 *data) {
@@ -263,7 +289,7 @@ bool rpx_load(Title *t, Module *m) {
             if (big ? !names(st, t, sh, n, s) : !(str = sec_load(st, t, &sh[s->link], NULL, NULL))) { LOG("no room for the names"); return false; }
             val = symn * 4 < 0x40000 ? malloc(symn * 4) : symn * 4 <= g_tex.size ? g_tex.base : NULL;   // retail tables are huge; no texture lives there yet
         } else if (s->type == SHT_RPL_FILEINFO) {
-            u32 fi[24]; rd(t->f, t->rpx_off + s->off, fi, sizeof fi);
+            u32 fi[24]; rd(t, t->rpx_off + s->off, fi, sizeof fi);
             if (fi[11] > m->stack) m->stack = fi[11];
         } else if (s->flags & SHF_TLS) {               // data first, then the zeros
             u32 e = s->addr + sec_size(t, s); if (!g_tls) g_tls = (u8 *)s->addr; if (s->type == 1) { g_tls_init = sec_size(t, s); sec_load(st, t, s, xlat(&b, s->addr), NULL); } if (e - (u32)g_tls > g_tls_size) g_tls_size = e - (u32)g_tls;
@@ -356,6 +382,7 @@ bool rpx_load(Title *t, Module *m) {
     }
     for (u32 r = 0; r < NREP; r++) if (rep[r]) { u32 *w = rep[r], f = (u32)s_rep[r].fn; w[0] = 0x3D800000 | f >> 16; w[1] = 0x618C0000 | (f & 0xffff); w[2] = 0x7D8903A6; w[3] = 0x4E800420; LOG("replaced %s", s_rep[r].name); }
     LOG("%u small-data setups neutralised", (unsigned)neabi);
+    for (int i = 0; i < n; i++) if ((sh[i].flags & SHF_EXEC) && sh[i].type == 1) { u32 *w = (u32 *)xlat(&b, sh[i].addr); if (w && szs_hook(w, sec_size(t, &sh[i]) / 4)) LOG("replaced the SZS decoder"); }
     // New Super Mario Bros. U draws the player's Mii from Nintendo's face parts file
     // in console storage, which no game dump holds. Without it there is no model, and
     // the menu uses model 0 unchecked: leave an icon without a model out.
