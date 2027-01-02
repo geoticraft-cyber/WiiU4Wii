@@ -298,18 +298,9 @@ index 0000000..ad94b72
 +    pub fn wr(&self, i: usize, v: u32) { self.reg(i).store(v, SeqCst) }
 +}
 diff --git a/core/src/bus.rs b/core/src/bus.rs
-index f465522..74d64ce 100644
+index f465522..d5735cd 100644
 --- a/core/src/bus.rs
 +++ b/core/src/bus.rs
-@@ -33,7 +33,7 @@ pub struct Bus {
-     pub sha: ShaInterface,
-     pub ehci: EhcInterface,
-     pub ohci0: OhcInterface,
--    pub ohci1: OhcInterface,
-+    pub ohci1: crate::dev::bt::Ohc1,
-     pub sd0: SDInterface,
-     pub sd1: WLANInterface,
- 
 @@ -52,17 +52,17 @@ impl Bus {
              mrom: BigEndianMemory::new(0x0000_2000, Some("./boot0.bin")),
              sram0: BigEndianMemory::new(0x0001_0000, None),
@@ -328,7 +319,7 @@ index f465522..74d64ce 100644
 -            ohci1: OhcInterface { idx: 1, ..Default::default() },
 -            sd0: SDInterface::default(),
 +            ohci0: OhcInterface::new(0),
-+            ohci1: Default::default(),
++            ohci1: OhcInterface::new(1),
 +            sd0: SDInterface::new(),
              sd1: WLANInterface::default(),
  
@@ -364,7 +355,7 @@ index 98d07d3..74cf20c 100644
      }
  
 diff --git a/core/src/bus/mmio.rs b/core/src/bus/mmio.rs
-index 1d845bd..75f1b91 100644
+index 1d845bd..c272d5f 100644
 --- a/core/src/bus/mmio.rs
 +++ b/core/src/bus/mmio.rs
 @@ -66,10 +66,11 @@ impl Bus {
@@ -384,7 +375,7 @@ index 1d845bd..75f1b91 100644
      /// Emulate a slice of work on the system bus.
      pub fn step(&mut self, cpu_cycle: usize) {
          self.handle_step_hlwd(cpu_cycle);
-+        self.step_ehci(); self.step_ohci(); self.step_bt();
++        self.step_ehci(); self.step_ohci();
          if !self.tasks.is_empty() {
              self.drain_tasks();
          }
@@ -522,23 +513,11 @@ index 08c5b17..539a7ff 100644
              _ => {},
          }
  
-diff --git a/core/src/dev.rs b/core/src/dev.rs
-index 64da5eb..bd0d059 100644
---- a/core/src/dev.rs
-+++ b/core/src/dev.rs
-@@ -12,6 +12,7 @@ pub mod sha;
- pub mod ehci;
- /// USB Open Host Controller interface.
- pub mod ohci;
-+pub mod bt;
- /// SD Host Controller interface.
- pub mod sdhc;
- 
 diff --git a/core/src/dev/ehci.rs b/core/src/dev/ehci.rs
-index 05b4565..92229d5 100644
+index 05b4565..b4033f4 100644
 --- a/core/src/dev/ehci.rs
 +++ b/core/src/dev/ehci.rs
-@@ -1,55 +1,243 @@
+@@ -1,55 +1,242 @@
 -
 +//! EHCI host controller (big-endian registers and descriptors, as Hollywood
 +//! wires it) with one high-speed mass-storage stick backed by USB_IMAGE.
@@ -665,7 +644,6 @@ index 05b4565..92229d5 100644
 +        if !there && self.two.img.is_some() { self.two = Stick::default(); self.port[0] = self.port[0] & !5 | 2; println!("USB second stick out"); }
 +    }
 +    /// Port 0 belongs to the companion controller once software has handed it over.
-+    pub fn inner(&self) -> bool { crate::dev::hlwd::cold::on() && (self.cf & 1 == 0 || self.port[2] & 0x2000 != 0) }
 +    pub fn owner(&self, p: usize) -> bool { self.port[p] & 0x2000 != 0 }
 +    pub fn companion(&mut self, there: bool) {
 +        let p = self.port[0];
@@ -685,7 +663,7 @@ index 05b4565..92229d5 100644
 -        };
 -        BusPacket::Word(val)
 +        BusPacket::Word(match off {
-+            0x00 => 0x0100_0010, 0x04 => PORTS as u32 | 0x10, 0x08 => 4,
++            0x00 => 0x0100_0010, 0x04 => PORTS as u32 | 0x10, 0x08 => 0,
 +            0x10 => self.cmd, 0x14 => self.sts, 0x18 => self.intr, 0x1c => { self.frame = self.frame.wrapping_add(8); self.frame & 0x3fff }
 +            0x20 => 0, 0x24 => self.periodic, 0x28 => self.async_, 0x50 => self.cf,
 +            0x54..=0x60 => self.port[(off - 0x54) / 4],
@@ -708,7 +686,7 @@ index 05b4565..92229d5 100644
 +                self.sts = (self.sts & !0x9000) | if val & 1 == 0 { 0x1000 } else { 0 } | if val & 0x21 == 0x21 { 0x8000 } else { 0 };
 +            }
 +            0x14 => self.sts &= !(val & 0x3f),
-+            0x18 => self.intr = val, 0x1c => self.frame = val, 0x20 => {}, 0x24 => self.periodic = val, 0x28 => self.async_ = val, 0x50 => { if val & 1 != 0 && self.cf & 1 == 0 { for p in self.port.iter_mut() { *p &= !0x2000; } self.port[2] |= 0x803; } self.cf = val; }
++            0x18 => self.intr = val, 0x1c => self.frame = val, 0x20 => {}, 0x24 => self.periodic = val, 0x28 => self.async_ = val, 0x50 => self.cf = val,
 +            0x54..=0x60 => {
 +                let i = (off - 0x54) / 4; let p = self.port[i];
 +                let mut n = (p & !(p & val & 0x2a)) & !0x1100 | val & 0x1100;           // write-1-to-clear changes; reset and power bits
@@ -718,7 +696,7 @@ index 05b4565..92229d5 100644
 +                if val & 0x100 != 0 { n &= !4; }
 +                self.port[i] = n;
 +            }
-+            0x80..=0xfc => { if off == 0xa4 { crate::dev::hlwd::cold::phy(val); } self.vend[(off - 0x80) / 4] = val }
++            0x80..=0xfc => self.vend[(off - 0x80) / 4] = val,
 +            _ => panic!("EHCI write {:08x} at {:04x} unimpl", val, off),
          }
          None
@@ -818,7 +796,7 @@ index 05b4565..92229d5 100644
 +    }
 +}
 diff --git a/core/src/dev/hlwd.rs b/core/src/dev/hlwd.rs
-index 20afd58..b0c1001 100644
+index 20afd58..b20f987 100644
 --- a/core/src/dev/hlwd.rs
 +++ b/core/src/dev/hlwd.rs
 @@ -24,12 +24,21 @@ pub struct TimerInterface {
@@ -843,45 +821,16 @@ index 20afd58..b0c1001 100644
          // Fine as long as bus steps are interleaved with CPU steps I guess?
          if current_cpu_cycle - self.cpu_cycle_prev >= Self::CPU_CLK_DIV {
              self.timer += 1;
-@@ -183,7 +192,7 @@ pub struct Hollywood {
-     pub io_str_ctrl0: u32,
-     pub io_str_ctrl1: u32,
+@@ -207,7 +216,7 @@ impl Hollywood {
  
--    pub usb_frc_rst: u32,
-+    pub usb_frc_rst: u32, pub pll_ok: u32,
-     pub ppc_on: bool,
- }
- impl Hollywood {
-@@ -205,9 +214,9 @@ impl Hollywood {
-             mi: compat::mem::MemInterface::new(),
-             ddr: ddr::DdrInterface::new(),
- 
--            usb_frc_rst: 0,
-+            usb_frc_rst: 0, pll_ok: 0,
+             usb_frc_rst: 0,
              arb: ArbCfgInterface::default(),
 -            resets: 0,
 +            resets: 0x0000_0031,
              clocks: 0,
              compat: 0,
              spare0: 0,
-@@ -232,6 +241,7 @@ impl MmioDevice for Hollywood {
-             0x060           => self.busctrl.srnprot,
-             0x064           => self.busctrl.ahbprot,
-             0x070           => self.busctrl.aipprot,
-+            0x088           => self.usb_frc_rst,
-             0x0c0..=0x0d8   => self.gpio.ppc.read_handler(off - 0xc0),
-             0x0dc..=0x0fc   => self.gpio.arm.read_handler(off - 0xdc),
-             0x100..=0x13c   => self.arb.read_handler(off - 0x100),
-@@ -279,7 +289,7 @@ impl MmioDevice for Hollywood {
-             }
-             0x064 => self.busctrl.ahbprot = val,
-             0x070 => self.busctrl.aipprot = val,
--            0x088 => self.usb_frc_rst = val,
-+            0x088 => { if val == 0xfe { self.pll_ok = 0; } cold::step(val, self.pll_ok == 4); self.usb_frc_rst = val },
-             0x0c0..=0x0d8 => self.gpio.ppc.write_handler(off - 0xc0, val),
-             0x0dc..=0x0fc => {
-                 self.task = self.gpio.arm.write_handler(off - 0xdc, val);
-@@ -320,6 +330,15 @@ impl MmioDevice for Hollywood {
+@@ -320,6 +329,15 @@ impl MmioDevice for Hollywood {
                      }
                  }
  
@@ -897,32 +846,6 @@ index 20afd58..b0c1001 100644
                  println!("HLWD resets={:08x}", val);
                  self.resets = val;
              },
-@@ -330,7 +349,7 @@ impl MmioDevice for Hollywood {
-             0x1c8 => self.pll.vi_ext = val,
-             0x1cc => self.pll.ai = val,
-             0x1d0 => self.pll.ai_ext = val,
--            0x1d8 => self.pll.usb_ext = val,
-+            0x1d8 => { let want = [0x4000_0000, 0, 0x4000_0000, 0xc000_0000][(self.pll_ok & 3) as usize]; if self.pll_ok < 4 && val & 0xc000_0000 == want || self.pll_ok == 0 && val >> 31 == 0 { self.pll_ok += 1; } self.pll.usb_ext = val },
-             0x1e0 => self.io_str_ctrl0 = val,
-             0x1e4 => self.io_str_ctrl1 = val,
-             0x1ec => self.otp.write_handler(val),
-@@ -371,3 +390,16 @@ impl Bus {
- }
- 
- 
-+
-+/// WII_COLD=1: started without IOS. The Bluetooth adapter shows up only after the USB block was reset in IOS's order.
-+pub mod cold {
-+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-+    static AT: AtomicU32 = AtomicU32::new(0);
-+    const ORDER: [u32; 8] = [0xfe, 0xf6, 0xf4, 0xf0, 0x70, 0x60, 0x40, 0];
-+    pub fn step(v: u32, pll: bool) {
-+        let n = AT.load(SeqCst) as usize; println!("USB reset {:02x}, clock {}", v, if pll { "ok" } else { "-" });
-+        if v == 0xfe { AT.store(1, SeqCst); } else if n > 0 && n < 8 && ORDER[n] == v && pll { AT.store(n as u32 + 1, SeqCst); } else { AT.store(0, SeqCst); }
-+    }
-+    pub fn phy(v: u32) { if v & 0x4000 != 0 && AT.load(SeqCst) == 8 { AT.store(9, SeqCst); println!("USB block is on"); } }
-+    pub fn on() -> bool { use std::sync::OnceLock; static C: OnceLock<bool> = OnceLock::new(); !*C.get_or_init(|| std::env::var("WII_COLD").is_ok()) || AT.load(SeqCst) == 9 }
-+}
 diff --git a/core/src/dev/hlwd/compat/exi.rs b/core/src/dev/hlwd/compat/exi.rs
 index 137ee3d..853e7e2 100644
 --- a/core/src/dev/hlwd/compat/exi.rs

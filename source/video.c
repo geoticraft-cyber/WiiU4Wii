@@ -33,7 +33,6 @@ static const char *where(u32 a) {                            // addresses in the
     u32 at = (u32)g_text.base; if (a >= at && a < at + g_text.size) snprintf(o, 20, "title+%x", (unsigned)(a - at)); else snprintf(o, 20, "%08x", (unsigned)a); return o;
 }
 static bool mapped(u32 a) { return !(a & 3) && ((a >= 0x80000000 && a < 0x81800000) || (a >= 0x90000000 && a < 0x94000000)); }
-static u32 s_bad; static char s_badt[3][80]; static u64 s_badat;
 void fatal_show(const char *why, void *ctx) {
     static bool again; if (again) for (;;); again = true;
 #ifdef ARMBOOT
@@ -53,7 +52,6 @@ void fatal_show(const char *why, void *ctx) {
     vu32 *s = (vu32 *)(PAD_AT | 0xC0000000);
     put("USB: %u repeated, %u short, flush %04x. Swap: %u in, %u out, %u wrong", (unsigned)s[USB_BAD], (unsigned)s[USB_SHORT], (unsigned)s[USB_FLUSH], (unsigned)g_vm.disk_in, (unsigned)g_vm.blk_out, (unsigned)g_vm.bad);
 #endif
-    if (s_bad) { put("%u bad reads before", (unsigned)s_bad); for (int i = 0; i < 3; i++) put("%s", s_badt[i]); }
     s_row++; for (u32 i = g_lastn > NLAST ? g_lastn - NLAST : 0; i < g_lastn && s_row < 26; i++) put("%s", g_last[i % NLAST]);
     s_row = 27; put("RESET: back to the menu");
 #ifdef ARMBOOT
@@ -66,35 +64,9 @@ void fatal_show(const char *why, void *ctx) {
 #endif
     for (;;);
 }
-// A title that reads from an address where nothing is gets a 0 and goes on. What it was about is kept for a photo: the
-// first 512 words from the base register on, as Minecraft's tables of small numbers, and which of them are not small.
-#ifdef BADTEST
-#define BADMAX 2000000000
-#else
-#define BADMAX 100000
-#endif
-static bool bad_read(PPCContext *c, u32 dar) {
-    u32 at = (u32)g_text.base; if (!g_text.size || c->pc < at || c->pc - at >= g_text.size || s_bad >= BADMAX) return false;
-    u32 *ip = vm_peek(c->pc); if (!ip && mapped(c->pc)) ip = (u32 *)c->pc; if (!ip) return false;
-    u32 w = *ip, op = w >> 26, x = w >> 1 & 1023, a = w >> 16 & 31, b = w >> 11 & 31;
-    if (!(op == 32 || op == 34 || op == 40 || op == 42 || (op == 31 && (x == 23 || x == 87 || x == 279 || x == 343)))) return false;      // whole registers, nothing else changes
-    if (!s_bad++) {
-        u32 odd = 0, seen = 0, first = 0, v[3] = { 0 }; for (u32 i = 0; i < 512; i++) { u32 q = c->gpr[a] + i * 4, *p = vm_peek(q); if (!p && mapped(q)) p = (u32 *)q; if (!p) continue; seen++; if (*p > 0xffff) { if (!odd) first = i; if (odd < 3) v[odd] = *p; odd++; } }
-        snprintf(s_badt[0], 80, "Bad read at %s from %s: %08x", where(c->pc), where(c->lr), (unsigned)dar);
-        snprintf(s_badt[1], 80, "r%u %08x r%u %08x r12 %08x r0 %08x", (unsigned)a, (unsigned)c->gpr[a], (unsigned)b, (unsigned)c->gpr[b], (unsigned)c->gpr[12], (unsigned)c->gpr[0]);
-        snprintf(s_badt[2], 80, "table: %u of %u odd, from %u: %08x %08x %08x", (unsigned)odd, (unsigned)seen, (unsigned)first, (unsigned)v[0], (unsigned)v[1], (unsigned)v[2]);
-        s_badat = PPCGetTickCount();
-    }
-    c->gpr[w >> 21 & 31] = 0; c->pc += 4; return true;
-}
-static void bad_show(void) {                             // for half a minute
-    if (!s_bad || PPCGetTickCount() - s_badat > PPCMsToTicks(30000)) return;
-    char b[80]; snprintf(b, sizeof b, "WiiU4Wii went on after %u bad reads. Please take a photo.", (unsigned)s_bad); gfx_begin2d(640, 480); gfx_quad(0, 24, 640, 76, 0x301020ff); gfx_text(8, 28, 8, 16, 0xffffffff, b);
-    for (int i = 0; i < 3; i++) gfx_text(8, 46 + i * 17, 8, 16, 0xffffffff, s_badt[i]);
-}
 static void panic(unsigned id, PPCContext *c) {
     static const char *const N[] = { [1] = "Reset", [2] = "Machine check", [3] = "Bad memory access", [4] = "Jump to nowhere", [6] = "Alignment", [7] = "Illegal instruction", [8] = "FPU" };
-    char b[80]; u32 dar, dsisr; __asm__("mfspr %0,19; mfspr %1,18" : "=r"(dar), "=r"(dsisr)); if (id == 3 && bad_read(c, dar)) return; snprintf(b, sizeof b, "%s (%u), address %08x, reason %08x", id < 9 && N[id] ? N[id] : "Exception", id, (unsigned)dar, (unsigned)dsisr); fatal_show(b, c);
+    char b[80]; u32 dar, dsisr; __asm__("mfspr %0,19; mfspr %1,18" : "=r"(dar), "=r"(dsisr)); snprintf(b, sizeof b, "%s (%u), address %08x, reason %08x", id < 9 && N[id] ? N[id] : "Exception", id, (unsigned)dar, (unsigned)dsisr); fatal_show(b, c);
 }
 
 // The GPU's 1 MB of texture memory. The library gives every texture that is loaded the next 32 KB, even the one that was
@@ -171,7 +143,6 @@ static void fps(void) {                                     // frames of the tit
     gfx_begin2d(640, g_gh); gfx_quad(16, 18, w * 8 + 8, 20, 0x000000ff); gfx_text(20, 20, 8, 16, 0xffff00ff, s);
 }
 void video_copy(void) {                                     // the frame buffer as it is now will be the next picture
-    if (!g_in_menu) bad_show();
     if (g_opt.fps && !g_in_menu) fps();
     GX_DrawDone(); GX_CopyDisp((u8 *)s_xfb[s_cur ^ 1] + (s_xh - g_gh) / 2 * 1280, GX_FALSE); GX_DrawDone();
 }

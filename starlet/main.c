@@ -65,12 +65,11 @@ void _main(void *base) {
 #endif
     mem_initialize();
     con_printf("system clock %u Hz\n", g_bus);
-    for (int i = 0; i < 13; i++) ((volatile u32 *)PAD_AT)[i] = 0;
-    con_printf("WiiU4Wii Starlet firmware %d, %s\n", MB_VERSION, "WU4W-BUILD-0015");     // ArmbootNow looks for this in the file
+    for (int i = 0; i < 11; i++) ((volatile u32 *)PAD_AT)[i] = 0;
+    con_printf("WiiU4Wii Starlet firmware %d, %s\n", MB_VERSION, "WU4W-BUILD-0013");     // ArmbootNow looks for this in the file
     set32(HW_GPIO1OWNER, 0xc120);                          // Broadway drives the video encoder, sensor bar and slot LED
     write32(HW_ARMIRQMASK, 0); write32(HW_ARMIRQFLAG, 0xffffffff);
-    sd_init(); bool fresh = usb_power(false); usb_init(); bt_init();
-    if (!bt_there(1000)) { con_printf("bluetooth: not there, once more\n"); if (!fresh) { usb_power(true); usb_init(); } else usb_inner(true); bt_init(); bt_there(1000); }
+    sd_init(); usb_init(); bt_init();
 reload:;
     int r = -1, u = -1;
     if ((r = boot_again()) && (r = boot_ram()) && (r = boot_load(&g_sd)) && (u = boot_load(&g_usb)) && usb_swap()) { u = boot_load(&g_usb); usb_swap(); }      // may be on the other stick than the games
@@ -89,7 +88,7 @@ reload:;
     write32(HW_ARMIRQMASK, 1u << 31 | 1);
     for (;;) {
         while (!(read32(HW_IPC_ARMCTRL) & ARM_X1)) {
-            ((volatile u32 *)PAD_AT)[FW_BUSY] = 1; bt_poll(); usb_watch(); bt_plug(); ((volatile u32 *)PAD_AT)[FW_BUSY] = 0; if (read32(HW_IPC_ARMCTRL) & ARM_X1) break;
+            bt_poll(); usb_watch(); bt_plug(); if (read32(HW_IPC_ARMCTRL) & ARM_X1) break;
             u32 at = ticks() + 4 * MS; write32(HW_ALARM, at);                 // wakes for the remote too
             if ((int)(at - ticks()) > (int)MS)                                 // it only goes off at that very tick
                 __asm__ volatile("mcr p15, 0, %0, c7, c0, 4" :: "r"(0));   // sleep

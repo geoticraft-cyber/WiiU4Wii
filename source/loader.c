@@ -398,9 +398,6 @@ bool rpx_load(Title *t, Module *m) {
     free(r); if (val != g_tex.base) free(val); free(str); free(s_nm); s_nm = NULL; s_nnm = 0; free(sh); free(st);
     DCFlushRange(g_image.base, g_image.size);
     ICInvalidateRange(g_image.base, g_image.size);
-#ifdef BADTEST                    // the register goes wrong as it did on a real Wii
-    if (g_text.size > 0x10ebc80) { u32 *t = (u32 *)((u8 *)g_text.base + 0x10ebc7c); LOG("BADTEST %08x", (unsigned)*t); if (*t == 0x7e8cba14) *t = 0x3e80157e; }
-#endif
     if (g_text.size) vm_code(g_text.base, (tsz + 0xfff) & ~0xfff);
     opt_patch(setsize, closefont);
     m->entry = (u32)xlat(&b, entry);

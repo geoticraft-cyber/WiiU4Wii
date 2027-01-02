@@ -164,11 +164,7 @@ static int transfer(u32 lba, u32 n, u32 phys, bool in) {
         // The bounce buffer sits in MEM2: Hollywood's USB DMA to MEM1 is not
         // relied upon, and MEM2 buffers are used directly.
         bool bounce = phys < 0x10000000;
-        u32 k = bounce ? BOUNCE_SIZE / 512 : 240; // the longest that every stick is known to take
-        // Flash is written in blocks of its own: pieces that end on their borders, 64 KB apart, spare the stick from reading and
-        // rewriting the rest of a block, which costs it far more than one more command.
-        if (!in) { u32 a = bounce ? 32 : 128, to = a - lba % a; k = to; }
-        if (k > n) k = n;
+        u32 k = bounce ? BOUNCE_SIZE / 512 : 240; if (k > n) k = n;     // the longest that every stick is known to take
         u32 at = bounce ? BOUNCE : phys, len = k * 512; int r = -1;
         if (bounce && !in) { dc_invalidaterange((void *)phys, len); memcpy32((void *)BOUNCE, (void *)phys, len); sync_out(); }
         for (int try = 0; try < 4 && r; try++) {
@@ -217,25 +213,6 @@ static bool enumerate(void) {
     return true;
 }
 static int s_port = -1; static u32 s_not;
-// Started by BootMii, nobody has switched the USB block on yet, and the Bluetooth adapter does not show up. What IOS does
-// for that when it starts, after starstruck (GPL v2, (C) 2021 DacoTaco, kernel/source/peripherals/usb.c and core/pll.c):
-// clock, resets one after the other, and the settings of the physical part. Returns false if it was on already.
-#define USBFRCRST 0x0d800088
-#define PLLUSBEXT 0x0d8001d8
-bool usb_power(bool again) {
-    u32 was = read32(EHCI + 0xa4), rst = read32(USBFRCRST), pll = read32(PLLUSBEXT), rev = read32(HW_VERSION) & 15;
-    con_printf("usb: block %08x %08x %08x, chip %08x\n", was, rst, pll, read32(HW_VERSION));
-    if (!again && was & 0x4000 && !(rst & 0xff) && pll >> 30 == 3) return false;
-    write32(USBFRCRST, 0xfe); udelay(2);
-    write32(PLLUSBEXT, pll & 0x7fffffff); udelay(2); write32(PLLUSBEXT, pll & 0x3fffffff); udelay(10);
-    write32(PLLUSBEXT, read32(PLLUSBEXT) | 0x40000000); udelay(50); write32(PLLUSBEXT, read32(PLLUSBEXT) | 0x80000000); udelay(2);
-    static const u8 step[7] = { 0xf6, 0xf4, 0xf0, 0x70, 0x60, 0x40, 0 }; for (int i = 0; i < 7; i++) { write32(USBFRCRST, step[i]); udelay(i ? 2 : 50); }
-    static const u8 conf[3][2] = { { 2, 0 }, { 4, 0 }, { 5, 15 } }; const u8 *c = conf[rev > 2 ? 2 : rev]; u32 a = rev < 2 ? 0x26 : 0x23;
-    write32(EHCI + 0xb0, (c[0] * 5 - 4) << 8 | 0x20000); write32(EHCI + 0xb4, c[0] << 8 | (u32)c[1] << 23 | 0x2014);
-    write32(EHCI + 0xa4, a); udelay(2); write32(EHCI + 0xa4, a | 0x2000); udelay(2); write32(EHCI + 0xa4, a | 0x4000); udelay(20);
-    write32(EHCI + 0xcc, 0x111); udelay(1000); s_sick = true;
-    con_printf("usb: switched on, now %08x %08x %08x\n", read32(EHCI + 0xa4), read32(USBFRCRST), read32(PLLUSBEXT)); return true;
-}
 // The inner ports, for Bluetooth, belong to the other controller. again: takes them back first, resets what is there, as
 // for any device that turns out not to be high speed, and then hands them over.
 void usb_inner(bool again) {
